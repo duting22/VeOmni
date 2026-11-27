@@ -82,9 +82,6 @@ Known limitations:
 - Distributed PLE training expects pretrained or DCP weights. Initializing from
   scratch after PLE parameters become DTensors is not supported by the upstream
   Hugging Face initializer.
-- The real checkpoint schema and shard reads plus two-process lookup/backward
-  semantics are validated without materializing the 95 GiB table. A real
-  multi-node load-and-train smoke run remains the final deployment gate.
 
 ## Compact QSA indexing on Ascend
 
@@ -100,6 +97,35 @@ forward prepares the device metadata before the decoder loop and reuses it acros
 QSA layers and checkpoint recomputation. Only rank-local query segment maps are
 materialized. Device tensors are not cached across forwards; direct indexer
 calls prepare their own metadata through the same validated path.
+
+## Optional Ascend 950 grouped RMSNorm and QHC
+
+The following fields select the two paths independently:
+
+```yaml
+model:
+  ops_implementation:
+    rms_norm_grouped_implementation: triton
+    qhc_implementation: triton
+```
+
+Both selections require Ascend 950/A5 (arch35), BF16 inputs, and Triton-Ascend.
+`rms_norm_grouped_implementation` defaults to `null`, inheriting
+`rms_norm_implementation`; `eager` forces grouped PyTorch normalization.
+It covers grouped offset norms in QHC and PLE, while ordinary norms keep their
+existing selection. `qhc_implementation` defaults to `eager` and preserves
+calls to the norm and projection modules. Its `triton` path includes grouped
+normalization within QHC, so the standalone grouped norm is not executed again.
+
+The QHC fusion uses native GEMMs for projections and Triton for normalization
+and elementwise forward/backward work. It requires plain bias-free `nn.Linear`
+projections with materialized local weights, no hooks on participating child
+modules, and no separately FSDP-sharded children. Keep FSDP wrapping at the decoder
+layer. Unsupported hardware, missing dependencies, and compilation errors raise
+without falling back to eager. Parameters and checkpoint keys are preserved;
+MTP remains unsupported, and vision-tower training behavior is unchanged. See
+[op selection](../../../../docs/design/op_selection.md#qwen4-exp-grouped-rmsnorm-and-qhc)
+for the full selection contract.
 
 ## Two-device pipeline regression
 

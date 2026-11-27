@@ -184,6 +184,10 @@ def test_make_eager_ops_config_covers_every_kernel_field():
     from veomni.arguments import OpsImplementationConfig
 
     selection = training_utils.make_eager_ops_config()
+    # Non-kernel switches and selectors without an eager implementation keep their defaults.
+    defaults = {
+        "qat_implementation": "none",
+        "rms_norm_grouped_implementation": None,
+    }
     for field in fields(OpsImplementationConfig):
-        expected = "none" if field.name == "qat_implementation" else "eager"
-        assert getattr(selection, field.name) == expected, field.name
+        assert getattr(selection, field.name) == defaults.get(field.name, "eager"), field.name

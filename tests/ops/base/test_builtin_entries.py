@@ -20,6 +20,7 @@ import pytest
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops import OP_REGISTRY
+from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
 from veomni.ops.platform import (
     GpuKernelRequirement,
     MluKernelRequirement,
@@ -45,10 +46,16 @@ _GPU_NVIDIA_SM100 = ("gpu", (("nvidia", 100, None),))
 _GPU_NVIDIA_SM90_TO_SM100 = ("gpu", (("nvidia", 90, 100),))
 _GPU_ROCM = ("gpu", (("rocm", None, None),))
 _NPU = ("npu", ())
+_ASCEND_950 = ("npu", ("ascend950",))
 _MLU = ("mlu", ())
 
 
 _BUILTIN_ENTRIES = (
+    ("qhc", "gated", "eager", "any", _ANY, ()),
+    ("qhc", "gated", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
+    ("qhc", "mixer", "eager", "any", _ANY, ()),
+    ("qhc", "mixer", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
+    ("rms_norm", "offset", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),
     ("async_ulysses_qkv", "standard", "eager", "any", _ANY, ()),
@@ -227,6 +234,8 @@ def _requirement_metadata(requirement):
             else:
                 raise AssertionError(f"unexpected GPU platform type: {type(platform).__name__}")
         return "gpu", tuple(platforms)
+    if isinstance(requirement, Ascend950KernelRequirement):
+        return "npu", ("ascend950",)
     if isinstance(requirement, NpuKernelRequirement):
         return "npu", ()
     if isinstance(requirement, MluKernelRequirement):

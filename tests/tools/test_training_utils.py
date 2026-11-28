@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -15,6 +16,38 @@ from veomni.utils.device import MOE_TRITON_DEVICE_TYPES
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def test_npu_cpu_affinity_requires_supported_topology(monkeypatch):
+    from tools import npu_cpu_affinity as affinity
+
+    bind = Mock()
+    probe = Mock(return_value=SimpleNamespace(stdout="\n".join(f"{i} 0 0 {i} Ascend950DT" for i in range(8))))
+    monkeypatch.setattr(affinity.sys, "platform", "linux")
+    monkeypatch.setattr(affinity.subprocess, "run", probe)
+    monkeypatch.setattr(affinity.os, "sched_setaffinity", bind, raising=False)
+    monkeypatch.setattr(affinity.os, "sched_getaffinity", lambda pid: set(range(192)), raising=False)
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_RANK", "0")
+    monkeypatch.setenv("ASCEND_RT_VISIBLE_DEVICES", "0,1,2,3,4,5,6,7")
+    monkeypatch.delenv("NPU_CPU_AFFINITY_ENABLE", raising=False)
+    affinity.apply_from_environment()
+    monkeypatch.setenv("NPU_CPU_AFFINITY_ENABLE", "true")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "4")
+    affinity.apply_from_environment()
+    probe.assert_not_called()
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    for rank, start in enumerate((144, 156, 48, 60, 72, 84, 168, 180)):
+        monkeypatch.setenv("LOCAL_RANK", str(rank))
+        affinity.apply_from_environment()
+        bind.assert_called_once_with(0, set(range(start, start + 12)))
+        bind.reset_mock()
+    monkeypatch.setattr(affinity.os, "sched_getaffinity", lambda pid: {0, 1})
+    affinity.apply_from_environment()
+    monkeypatch.setattr(affinity.os, "sched_getaffinity", lambda pid: set(range(192)))
+    probe.return_value.stdout = "7 0 0 7 Ascend910B"
+    affinity.apply_from_environment()
+    bind.assert_not_called()
 
 
 def test_dp_mean_without_distributed_initialization(monkeypatch):

@@ -21,6 +21,7 @@ import sys
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 from threading import Barrier
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -43,7 +44,7 @@ from tests.ops.tol import (
 from tests.ops.utils import make_grad_leaf
 from veomni.ops import resolve_op
 from veomni.ops.kernels.loss.cross_entropy_loss.standard import chunk_loss as chunk_loss_impl
-from veomni.utils.device import IS_CUDA_AVAILABLE
+from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -627,6 +628,52 @@ def test_eager_matches_hf_hidden_weight():
     out_e.backward()
     assert torch.allclose(hidden_e.grad, hidden_h.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
     assert torch.allclose(weight_e.grad, weight_h.grad, atol=EAGER_GRAD_ATOL, rtol=EAGER_GRAD_RTOL)
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Valid-only CE is registered on NPU")
+@pytest.mark.parametrize("valid", [[], [1, 4, 7, 8, 9], list(range(12))], ids=["ignored", "mixed", "supervised"])
+def test_valid_only_compacts_before_projection(valid):
+    """The projection must never see ignored rows, including across chunk boundaries."""
+    op = resolve_op("cross_entropy_loss", "standard", "chunk_loss_valid_only").wrapper
+    torch.manual_seed(23)
+    hidden = torch.randn(2, 6, 7, device="npu", requires_grad=True)
+    weight = torch.randn(11, 7, device="npu", requires_grad=True)
+    labels = torch.full((2, 6), -100, dtype=torch.long)
+    labels.view(-1)[valid] = torch.arange(len(valid)) % weight.size(0)
+    labels = labels.to(hidden.device)
+    # Use a global denominator distinct from the local supervised count.
+    logits = F.linear(hidden, weight)
+    expected = F.cross_entropy(logits.flatten(0, 1), labels.flatten(), reduction="sum") / 17
+    with patch.object(F, "linear", wraps=F.linear) as project:
+        actual = op(hidden, labels, weight, num_items_in_batch=17, chunk_size=3)
+    assert sum(call.args[0].numel() // hidden.size(-1) for call in project.call_args_list) == len(valid)
+    torch.testing.assert_close(actual, expected)
+    inputs = (hidden, weight)
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(expected, inputs))
+
+
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Valid-only CE is registered on NPU")
+def test_valid_only_uses_shifted_targets_and_preserves_batch_boundaries():
+    from veomni.models.loss_utils.cross_entropy_loss import ForCausalLMLoss
+    from veomni.ops import VeomniOp
+
+    torch.manual_seed(19)
+    labels = torch.tensor([[1, 2, -100, 3], [4, -100, 5, -100]], device="npu")
+    hidden = torch.randn(2, 4, 8, device="npu", requires_grad=True)
+    weight = torch.randn(7, 8, device="npu", requires_grad=True)
+    actual, logits, _ = ForCausalLMLoss(
+        hidden_states=hidden,
+        labels=labels,
+        weights=weight,
+        op=VeomniOp("cross_entropy_loss", "standard", "chunk_loss_valid_only"),
+        chunk_size=2,
+    )
+    selected = torch.stack((hidden[0, 0], hidden[0, 2], hidden[1, 1]))
+    expected = F.cross_entropy(selected @ weight.T, torch.tensor([2, 3, 5], device=hidden.device))
+    assert logits is None
+    torch.testing.assert_close(actual, expected)
+    inputs = hidden, weight
+    torch.testing.assert_close(torch.autograd.grad(actual, inputs), torch.autograd.grad(expected, inputs))
 
 
 def test_chunk_loss_matches_eager_with_uneven_valid_tokens():

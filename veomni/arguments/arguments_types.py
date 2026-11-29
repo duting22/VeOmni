@@ -1379,7 +1379,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "swiglu_mlp_implementation": frozenset(),
     "load_balancing_loss_implementation": frozenset(),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss", "chunk_loss_valid_only"}),
-    "moe_implementation": frozenset({"fused_npu"}),
+    "moe_implementation": frozenset({"fused_npu", "megamoe_npu"}),
 }
 
 _NPU_REQUIRED: Dict[str, frozenset] = {
@@ -1390,7 +1390,7 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss_valid_only"}),
-    "moe_implementation": frozenset({"fused_npu"}),
+    "moe_implementation": frozenset({"fused_npu", "megamoe_npu"}),
 }
 
 _AITER_ATTENTION_IMPLEMENTATIONS = frozenset(
@@ -1517,7 +1517,7 @@ class OpsImplementationConfig:
         metadata={
             "help": "MoE experts forward. 'fused_triton' (GPU SM70+ or MLU) | "
             "'fused_quack' (GPU SM90+) | 'deepgemm_fp8' (SM90/SM100 FP8 training) | 'fused_npu' (NPU) | "
-            "'fused_mlu' (MLU Apex grouped-GEMM) | 'eager'. "
+            "'megamoe_npu' (Ascend BF16 EP with merged gate/up weights) | 'fused_mlu' (MLU Apex grouped-GEMM) | 'eager'. "
             "Unset: 'fused_triton' on GPU, 'fused_npu' on NPU, 'fused_mlu' on MLU with Apex "
             "and 'fused_triton' otherwise."
         },

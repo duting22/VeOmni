@@ -34,6 +34,7 @@ from .gpt_oss import quack as gpt_oss_quack
 from .shared import unpermute
 from .standard import deepgemm as standard_deepgemm
 from .standard import eager as standard_eager
+from .standard import megamoe as standard_megamoe
 from .standard import mlu as standard_mlu
 from .standard import npu as standard_npu
 from .standard import quack as standard_quack
@@ -133,6 +134,16 @@ register_op(
     wrapper=standard_npu.wrapper,
     requirement=NpuKernelRequirement(),
     default=True,
+)
+
+register_op(
+    "moe_experts",
+    "standard",
+    "megamoe_npu",
+    description="HyperMulticore BF16 expert-parallel SwiGLU with merged gate/up weights",
+    wrapper=standard_megamoe.wrapper,
+    requirement=NpuKernelRequirement(),
+    requires=("hyper_multicore",),
 )
 
 register_op(

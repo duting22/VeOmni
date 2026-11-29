@@ -90,6 +90,7 @@ their matching CANN operators.
 
 | Package | Version | Used by |
 | --- | --- | --- |
+| `hyper-multicore` | `0.1.0.dev0` | MegaMoE expert parallelism (`moe_implementation=megamoe_npu`) |
 | `cann_ops_transformer_qhc_trial` | `1.0.0` | QHC TextGatedResidual (`qhc_implementation=ascendc`), with its custom OPP |
 
 ## Compact QSA indexing on Ascend

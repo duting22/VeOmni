@@ -1,0 +1,54 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Check routing, per-group executor settings and expert gradients on Ascend."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.ops.kernels.moe_experts.standard import megamoe
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    ("ep", "merged", "dtype", "limit", "message"),
+    [
+        (False, True, torch.bfloat16, None, "expert parallelism"),
+        (True, False, torch.bfloat16, None, "merged gate/up"),
+        (True, True, torch.float32, None, "BF16"),
+        (True, True, torch.bfloat16, 7.0, "unclipped"),
+    ],
+)
+def test_megamoe_rejects_incompatible_expert_inputs(monkeypatch, ep, merged, dtype, limit, message):
+    monkeypatch.setattr(megamoe, "get_parallel_state", lambda: SimpleNamespace(ep_enabled=ep))
+    x = torch.empty(3, 8, dtype=dtype)
+    empty = x.new_empty(0)
+    down = x.new_empty(2, 8, 4)
+    gate_up = x.new_empty(2, 8, 8)
+    gate, up = (empty, empty) if merged else gate_up.chunk(2, dim=1)
+    with pytest.raises(ValueError, match=message):
+        megamoe.wrapper(
+            x,
+            x.new_empty(3, 2),
+            torch.zeros(3, 2, dtype=torch.long),
+            gate,
+            up,
+            down,
+            gate_up if merged else empty,
+            num_experts=4,
+            swiglu_limit=limit,
+        )

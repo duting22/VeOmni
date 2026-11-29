@@ -133,6 +133,12 @@ for the full selection contract.
 Validate outputs and gradients against the eager path on the target Ascend
 software stack before enabling these selections in training.
 
+Set `qhc_implementation: ascendc` to use the Ascend 950 CANN QHC backend.
+It requires the `cann_ops_transformer_qhc_trial` wheel and its custom OPP.
+The final mixer inherits `qhc_implementation` unless
+`qhc_mixer_implementation` is set. For Ascend C gated QHC with a Triton mixer,
+set `qhc_implementation: ascendc` and `qhc_mixer_implementation: triton`.
+
 ## Two-device pipeline regression
 
 Run the daily toy regression with:

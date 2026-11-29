@@ -14,13 +14,13 @@
 
 """QHC kernel family: gated mixing with injection, and mixing without injection.
 
-Eager is the portable reference. The complete Triton implementation is an
-explicit opt-in restricted to Ascend 950; it is never a host default.
+Eager is the portable reference. The fused Triton and Ascend C implementations
+are explicit opt-ins for Ascend 950.
 """
 
 from ...registry import register_op
 from .._ascend950 import Ascend950KernelRequirement
-from . import eager, triton
+from . import ascendc, eager, triton
 
 
 register_op(
@@ -57,4 +57,24 @@ register_op(
     description="Ascend 950 complete Triton QHC with native GEMMs and gated mixing",
     requirement=Ascend950KernelRequirement(),
     requires=("triton", "torch_npu"),
+)
+
+register_op(
+    "qhc",
+    "gated",
+    "ascendc",
+    wrapper=ascendc.gated,
+    description="Ascend 950 CANN TextGatedResidual forward and backward with injection",
+    requirement=Ascend950KernelRequirement(),
+    requires=("cann_ops_transformer_qhc_trial", "torch_npu"),
+)
+
+register_op(
+    "qhc",
+    "mixer",
+    "ascendc",
+    wrapper=ascendc.mixer,
+    description="Ascend 950 CANN TextGatedResidual forward and backward without injection",
+    requirement=Ascend950KernelRequirement(),
+    requires=("cann_ops_transformer_qhc_trial", "torch_npu"),
 )

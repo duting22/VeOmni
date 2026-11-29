@@ -1372,7 +1372,8 @@ class TrainingArguments:
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
-    "qhc_implementation": frozenset({"triton"}),
+    "qhc_implementation": frozenset({"triton", "ascendc"}),
+    "qhc_mixer_implementation": frozenset({"triton", "ascendc"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "swiglu_mlp_implementation": frozenset(),
@@ -1384,7 +1385,8 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
-    "qhc_implementation": frozenset({"triton"}),
+    "qhc_implementation": frozenset({"triton", "ascendc"}),
+    "qhc_mixer_implementation": frozenset({"triton", "ascendc"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss_valid_only"}),
@@ -1549,15 +1551,20 @@ class OpsImplementationConfig:
             "Ordinary RMSNorm is unaffected. Requires triton-ascend."
         },
     )
-    qhc_implementation: Literal["eager", "triton"] = field(
+    qhc_implementation: Literal["eager", "triton", "ascendc"] = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp Hyper-Connection pre-mixing and injection-weight computation. "
-            "'eager' preserves the projection modules; 'triton' opts into the Ascend 950/A5 BF16 "
-            "fusion with native GEMMs (requires triton-ascend, plain bias-free nn.Linear projections). "
+            "'eager' preserves the projection modules; 'triton' uses the Ascend 950/A5 BF16 fusion "
+            "with native GEMMs; 'ascendc' uses the CANN TextGatedResidual forward and backward "
+            "(requires the cann_ops_transformer_qhc_trial package and its custom OPP). "
             "Unsupported hardware, wrapped projections and child-module hooks raise. "
             "Independent of rms_norm_grouped_implementation; defaults to 'eager'."
         },
+    )
+    qhc_mixer_implementation: Optional[Literal["eager", "triton", "ascendc"]] = field(
+        default=None,
+        metadata={"help": "Override the final Qwen4-Exp QHC mixer. Unset inherits qhc_implementation."},
     )
     swiglu_mlp_implementation: Optional[str] = field(
         default=None,
@@ -1803,11 +1810,12 @@ class OpsImplementationConfig:
         compatibility are validated by instance-local ``VeomniOp``
         resolution — not duplicated here.
         """
-        for field_name in ("rms_norm_grouped_implementation", "qhc_implementation"):
+        for field_name, allowed in (
+            ("rms_norm_grouped_implementation", (None, "eager", "triton")),
+            ("qhc_implementation", ("eager", "triton", "ascendc")),
+            ("qhc_mixer_implementation", (None, "eager", "triton", "ascendc")),
+        ):
             value = getattr(self, field_name)
-            allowed = (
-                (None, "eager", "triton") if field_name == "rms_norm_grouped_implementation" else ("eager", "triton")
-            )
             if value not in allowed:
                 raise ValueError(f"{field_name}={value!r} must be one of {allowed}.")
 

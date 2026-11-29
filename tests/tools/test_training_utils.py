@@ -221,6 +221,7 @@ def test_make_eager_ops_config_covers_every_kernel_field():
     defaults = {
         "qat_implementation": "none",
         "rms_norm_grouped_implementation": None,
+        "qhc_mixer_implementation": None,
     }
     for field in fields(OpsImplementationConfig):
         assert getattr(selection, field.name) == defaults.get(field.name, "eager"), field.name

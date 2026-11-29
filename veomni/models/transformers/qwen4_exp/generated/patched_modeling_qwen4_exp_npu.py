@@ -1555,10 +1555,11 @@ class Qwen4ExpTextGatedResidual(nn.Module):
         self.input_mix_weight_down = nn.Linear(hc_hidden_size, config.hc_lowrank, bias=False)
         self.input_mix_weight_up = nn.Linear(config.hc_lowrank, hc_hidden_size, bias=False)
         self.block_inject_weight = nn.Linear(hc_hidden_size, self.hc_count, bias=False) if use_combine else None
+        qhc_impl = config.ops_config.qhc_implementation
+        if not use_combine and config.ops_config.qhc_mixer_implementation is not None:
+            qhc_impl = config.ops_config.qhc_mixer_implementation
         self.veomni_qhc = (
-            VeomniOp("qhc", "gated" if use_combine else "mixer", "triton")
-            if config.ops_config.qhc_implementation == "triton"
-            else None
+            None if qhc_impl == "eager" else VeomniOp("qhc", "gated" if use_combine else "mixer", qhc_impl)
         )
 
     def forward(self, hyper_input):
@@ -1569,7 +1570,7 @@ class Qwen4ExpTextGatedResidual(nn.Module):
             )
         # --- Patch.1: Explicit QHC selection; retain the residual tensor outside the fused op. ---
         if self.veomni_qhc is not None:
-            validate_qhc_modules(self)
+            validate_qhc_modules(self, self.veomni_qhc.impl)
             weights = (
                 self.hc_norm.weight,
                 self.input_mix_weight_down.weight,

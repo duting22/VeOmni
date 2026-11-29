@@ -83,6 +83,15 @@ Known limitations:
   scratch after PLE parameters become DTensors is not supported by the upstream
   Hugging Face initializer.
 
+## Optional operator packages for Ascend 950
+
+Use the packages that correspond to the selected backends, together with
+their matching CANN operators.
+
+| Package | Version | Used by |
+| --- | --- | --- |
+| `cann_ops_transformer_qhc_trial` | `1.0.0` | QHC TextGatedResidual (`qhc_implementation=ascendc`), with its custom OPP |
+
 ## Compact QSA indexing on Ascend
 
 The indexer uses INT8 for NPU visibility gathers (the resulting mask is still
@@ -126,6 +135,12 @@ without falling back to eager. Parameters and checkpoint keys are preserved;
 MTP remains unsupported, and vision-tower training behavior is unchanged. See
 [op selection](../../../../docs/design/op_selection.md#qwen4-exp-grouped-rmsnorm-and-qhc)
 for the full selection contract.
+
+Set `qhc_implementation: ascendc` to use the Ascend 950 CANN QHC backend.
+It requires the `cann_ops_transformer_qhc_trial` wheel and its custom OPP.
+The final mixer inherits `qhc_implementation` unless
+`qhc_mixer_implementation` is set. For Ascend C gated QHC with a Triton mixer,
+set `qhc_implementation: ascendc` and `qhc_mixer_implementation: triton`.
 
 ## Two-device pipeline regression
 

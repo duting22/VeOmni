@@ -54,6 +54,22 @@ def _compare(reference, candidate, inputs, *, tolerance=0.01):
             assert error <= tolerance * norm + 1e-6, f"{kind} {index}: error={error}, reference norm={norm}"
 
 
+@pytest.mark.parametrize("variant", ["gated", "mixer"])
+def test_qhc_mixing(variant):
+    pytest.importorskip("cann_ops_transformer_qhc_trial")
+    args = [_bf16(1, 128, 4096), _bf16(4096) * 0.1, _bf16(128, 4096) / 64, _bf16(4096, 128) / 12]
+    if variant == "gated":
+        args.append(_bf16(4, 4096) / 64)
+    eager = resolve_op("qhc", variant, "eager").wrapper
+    fused = resolve_op("qhc", variant, "ascendc").wrapper
+    _compare(
+        lambda *xs: eager(*xs, hc_count=4, eps=1e-6),
+        lambda *xs: fused(*xs, hc_count=4, eps=1e-6),
+        args,
+        tolerance=0.02,
+    )
+
+
 def test_grouped_offset_norm():
     pytest.importorskip("triton")
     op = resolve_op("rms_norm", "offset", "triton").wrapper

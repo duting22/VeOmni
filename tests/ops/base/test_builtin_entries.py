@@ -53,8 +53,10 @@ _MLU = ("mlu", ())
 _BUILTIN_ENTRIES = (
     ("qhc", "gated", "eager", "any", _ANY, ()),
     ("qhc", "gated", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
+    ("qhc", "gated", "ascendc", "npu", _ASCEND_950, ("cann_ops_transformer_qhc_trial", "torch_npu")),
     ("qhc", "mixer", "eager", "any", _ANY, ()),
     ("qhc", "mixer", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
+    ("qhc", "mixer", "ascendc", "npu", _ASCEND_950, ("cann_ops_transformer_qhc_trial", "torch_npu")),
     ("rms_norm", "offset", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),
     ("moe_unpermute", "standard", "triton", "cuda", _GPU_NVIDIA_SM70, ("triton",)),

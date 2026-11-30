@@ -120,6 +120,7 @@ _BUILTIN_ENTRIES = (
     ("causal_conv1d", "standard", "fla", "mlu", _MLU, ("fla",)),
     ("causal_conv1d", "standard", "fla", "npu", _NPU, ("fla",)),
     ("causal_conv1d", "standard", "triton", "npu", _NPU, ("triton",)),
+    ("causal_conv1d", "standard", "fla_npu", "npu", _NPU, ("fla_npu",)),
     ("chunk_gated_delta_rule", "standard", "eager", "any", _ANY, ()),
     ("chunk_gated_delta_rule", "standard", "fla", "cuda", _GPU, ("fla",)),
     ("chunk_gated_delta_rule", "standard", "fla", "mlu", _MLU, ("fla",)),

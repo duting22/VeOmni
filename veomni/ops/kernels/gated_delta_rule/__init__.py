@@ -38,6 +38,7 @@ from ...platform import (
 from ...registry import register_op
 from .causal_conv1d.standard import eager as conv_eager
 from .causal_conv1d.standard import fla as conv_fla
+from .causal_conv1d.standard import fla_npu as conv_fla_npu
 from .causal_conv1d.standard import triton as conv_triton
 from .chunk_gated_delta_rule.standard import eager as chunk_eager
 from .chunk_gated_delta_rule.standard import fla as chunk_fla
@@ -147,6 +148,17 @@ register_op(
     description="Vendored Triton depthwise causal convolution with variable-length support",
     requirement=NpuKernelRequirement(),
     requires=("triton",),
+)
+
+register_op(
+    "causal_conv1d",
+    "standard",
+    "fla_npu",
+    conv_fla_npu.forward,
+    conv_fla_npu.backward,
+    description="AscendC depthwise causal convolution with variable-length support",
+    requirement=NpuKernelRequirement(),
+    requires=("fla_npu",),
 )
 
 register_op(

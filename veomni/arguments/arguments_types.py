@@ -1615,6 +1615,7 @@ class OpsImplementationConfig:
             "'eager' leaves causal_conv1d_fn unset; the varlen training path then raises "
             "because no torch fallback handles cu_seqlens. "
             "'triton' uses the vendored Triton-Ascend kernel (requires triton-ascend, NPU). "
+            "'fla_npu' uses the AscendC forward and backward kernels from fla_npu.ops.ascendc on NPU. "
             "Only affects varlen (dyn_bsz) training; a non-eager value on hardware without a "
             "matching backend raises when the model resolves its kernel."
         },

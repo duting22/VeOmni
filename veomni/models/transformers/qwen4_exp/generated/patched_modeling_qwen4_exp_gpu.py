@@ -49,6 +49,8 @@
 #      Match PLE lookup results to the mixed-precision activation dtype before communication
 #    - method_override: Qwen4ExpTextDecoderLayer.forward
 #      Pass packed sequence boundaries to Qwen4-Exp PLE
+#    - init_modification: Qwen4ExpTextModel
+#      Keep benchmark routing local to the model instance
 #    - method_override: Qwen4ExpTextModel.forward
 #      Coordinate global QSA metadata with local RoPE/GDN/PLE tensors under Ulysses
 #    - method_override: Qwen4ExpVisionModel.rot_pos_emb
@@ -75,6 +77,8 @@
 #      Bind ForCausalLMLoss and load_balancing_loss VeomniOps
 #    - method_override: Qwen4ExpForConditionalGeneration.forward
 #      Always call ForCausalLMLoss and load_balancing_loss VeomniOps
+#    - method_override: Qwen4ExpTextTopKRouter.forward
+#      Score round-robin expert IDs with the native gate
 #    - method_override: Qwen4ExpTextSparseMoeBlock.forward
 #      Call maybe_replay_indices for RL router replay
 #
@@ -268,6 +272,25 @@ class _Qwen4ExpScaleGradient(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad_output: torch.Tensor):
         return grad_output / ctx.divisor, None
+
+
+def _qwen4_exp_round_robin_ids(text_model, num_tokens, ep_rank, device):
+    top_k = text_model.config.num_experts_per_tok
+    num_experts = text_model.config.num_experts
+    key = (num_tokens, top_k, num_experts, ep_rank, device)
+    cached = text_model._round_robin_cache
+    if cached is None or cached[0] != key:
+        if not 1 <= top_k <= num_experts:
+            raise ValueError("Round-robin routing requires 1 <= num_experts_per_tok <= num_experts.")
+        # Equal-length EP ranks own consecutive sections of the same cyclic sequence.
+        # A cache filled during inference must also be usable by gather's backward.
+        with torch.inference_mode(False):
+            num_slots = num_tokens * top_k
+            start = ep_rank * num_slots
+            slots = torch.arange(start, start + num_slots, dtype=torch.long, device=device)
+            ids = slots.remainder_(num_experts).view(num_tokens, top_k)
+        text_model._round_robin_cache = (key, ids)
+    return text_model._round_robin_cache[1]
 
 
 def qwen4_exp_mm_token_type_ids(input_ids, config):
@@ -1466,6 +1489,12 @@ class Qwen4ExpTextExperts(nn.Module):
         # --- Patch.1 ---
 
 
+# ======================================================================
+# [MODIFIED CLASS] Qwen4ExpTextTopKRouter
+# Methods patched: forward
+# ======================================================================
+
+
 class Qwen4ExpTextTopKRouter(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -1475,16 +1504,18 @@ class Qwen4ExpTextTopKRouter(nn.Module):
         self.hidden_dim = config.hidden_size
         self.weight = nn.Parameter(torch.zeros(self.num_experts, self.hidden_dim))
 
-    def forward(self, hidden_states):
+    def forward(self, hidden_states, round_robin_ids=None):
         hidden_states = hidden_states.reshape(-1, self.hidden_dim)
-        router_logits = F.linear(hidden_states, self.weight)  # (seq_len, num_experts)
-        router_probs = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
-        router_top_value, router_indices = torch.topk(router_probs, self.top_k, dim=-1)  # (seq_len, top_k)
+        router_logits = F.linear(hidden_states, self.weight)
+        router_probs = F.softmax(router_logits, dtype=torch.float, dim=-1)
+        if round_robin_ids is None:
+            weights, ids = torch.topk(router_probs, self.top_k, dim=-1)
+        else:
+            ids = round_robin_ids
+            weights = router_probs.gather(1, ids)
         if self.norm_topk_prob:
-            router_top_value /= router_top_value.sum(dim=-1, keepdim=True)
-        router_top_value = router_top_value.to(router_logits.dtype)
-        router_scores = router_top_value
-        return router_logits, router_scores, router_indices
+            weights /= weights.sum(dim=-1, keepdim=True)
+        return router_logits, weights.to(router_logits.dtype), ids
 
 
 # ======================================================================
@@ -1511,15 +1542,20 @@ class Qwen4ExpTextSparseMoeBlock(nn.Module):
     # is replicated here so the cross-framework controller stays
     # model-agnostic.
     # ================================================================
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+    def forward(self, hidden_states: torch.Tensor, round_robin_ids: torch.Tensor | None = None) -> torch.Tensor:
         """Replay expert indices while preserving native top-k weighting and local expert ops."""
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         hidden_states_reshaped = hidden_states.view(-1, hidden_dim)
         shared_expert_output = self.shared_expert(hidden_states_reshaped)
-        router_logits, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
+        if round_robin_ids is None:
+            router_logits, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
+        else:
+            router_logits, routing_weights, selected_experts = self.gate(hidden_states_reshaped, round_robin_ids)
         # --- Patch.1: Recompute weights for replayed indices from raw router logits. ---
         # Match the native router's optional normalization and output dtype.
         if get_active_replay() is not None:
+            if round_robin_ids is not None:
+                raise ValueError("Round-robin MoE routing and router replay cannot both select expert IDs.")
             target_dtype = routing_weights.dtype
             routing_scores = torch.nn.functional.softmax(router_logits, dtype=torch.float, dim=-1)
             selected_experts = maybe_replay_indices(self.gate, routing_scores, selected_experts)
@@ -2173,6 +2209,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         ple_packed_positions: torch.Tensor | None = None,
         ple_packed_boundary_indices: torch.Tensor | None = None,
         qsa_metadata: PreparedQSAMetadata | None = None,
+        round_robin_ids: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.FloatTensor:
         # --- Patch.1: Thread the packed boundaries into the PLE token mixers. ---
@@ -2221,7 +2258,9 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         hidden_states = hyper_input + injection.flatten(-2)
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
-        hidden_states = self.mlp(hidden_states)
+        hidden_states = (
+            self.mlp(hidden_states) if round_robin_ids is None else self.mlp(hidden_states, round_robin_ids)
+        )
 
         injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
         hidden_states = hyper_input + injection.flatten(-2)
@@ -2296,7 +2335,7 @@ class Qwen4ExpModelOutputWithPast(BaseModelOutputWithPast):
 
 # ======================================================================
 # [MODIFIED CLASS] Qwen4ExpTextModel
-# Methods patched: reverse_embedding, forward
+# Methods patched: reverse_embedding, forward, __init__
 # ======================================================================
 
 
@@ -2310,6 +2349,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         "hidden_states": Qwen4ExpTextDecoderLayer,
     }
 
+    # [modified __init__] Keep benchmark routing local to the model instance
     def __init__(self, config: Qwen4ExpTextConfig):
         super().__init__(config)
         self.embed_tokens = nn.Embedding(config.vocab_size, config.hidden_size, config.pad_token_id)
@@ -2320,6 +2360,9 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         self.hyper_connection_mixer = Qwen4ExpTextGatedResidual(config, use_combine=False)
         self.gradient_checkpointing = False
         self.post_init()
+        # Keep benchmark routing local to the model instance
+        self.force_moe_load_balance = False
+        self._round_robin_cache = None
 
     @merge_with_config_defaults
     @capture_outputs
@@ -2490,6 +2533,11 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             )
 
         # --- Patch.4: Run the patched decoder layers and restore the output layout. ---
+        if getattr(self, "force_moe_load_balance", False):
+            ep_rank = parallel_state.ep_rank if parallel_state.ep_enabled else 0
+            kwargs["round_robin_ids"] = _qwen4_exp_round_robin_ids(
+                self, inputs_embeds.shape[0] * inputs_embeds.shape[1], ep_rank, inputs_embeds.device
+            )
         for decoder_layer in self.layers[: self.config.num_hidden_layers]:
             hidden_states = decoder_layer(
                 hidden_states,

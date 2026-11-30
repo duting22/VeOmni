@@ -14,6 +14,8 @@
 
 """Qwen4-Exp routing, attention dispatch and frozen table contracts."""
 
+from types import SimpleNamespace
+
 import pytest
 import torch
 from transformers import AutoConfig
@@ -26,6 +28,46 @@ from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+@pytest.mark.parametrize("tokens,experts,k,world", [(3, 7, 2, 4), (13, 512, 10, 16)])
+def test_round_robin_is_balanced_across_ep_ranks(tokens, experts, k, world):
+    model = SimpleNamespace(
+        config=SimpleNamespace(num_experts=experts, num_experts_per_tok=k), _round_robin_cache=None
+    )
+    ids = []
+    for rank in range(world):
+        selected = modeling._qwen4_exp_round_robin_ids(model, tokens, rank, torch.device("cpu"))
+        assert modeling._qwen4_exp_round_robin_ids(model, tokens, rank, torch.device("cpu")) is selected
+        ids.append(selected)
+    flat = torch.cat(ids).flatten()
+    torch.testing.assert_close(flat, torch.arange(tokens * world * k) % experts)
+    counts = flat.bincount(minlength=experts)
+    assert counts.max() - counts.min() <= 1
+
+
+@pytest.mark.parametrize("normalize", [False, True])
+@pytest.mark.parametrize("forced", [False, True])
+def test_router_uses_learned_probabilities_and_gradients(normalize, forced):
+    config = SimpleNamespace(hidden_size=3, num_experts=5, num_experts_per_tok=2, norm_topk_prob=normalize)
+    router = modeling.Qwen4ExpTextTopKRouter(config)
+    with torch.no_grad():
+        router.weight.copy_(torch.arange(15).reshape(5, 3) / 10)
+    x = torch.tensor([[1.0, 0.5, 0.2], [0.1, -0.2, -1.0]], requires_grad=True)
+    ids = torch.tensor([[0, 1], [3, 4]]) if forced else None
+    logits, weights, chosen = router(x, ids)
+    expected_logits = x @ router.weight.T
+    expected_ids = ids if forced else torch.tensor([[4, 3], [0, 1]])
+    expected = expected_logits.softmax(-1).gather(1, expected_ids)
+    if normalize:
+        expected = expected / expected.sum(-1, keepdim=True)
+    torch.testing.assert_close(chosen, expected_ids)
+    torch.testing.assert_close(logits, expected_logits)
+    torch.testing.assert_close(weights, expected)
+    args = (x, router.weight)
+    torch.testing.assert_close(
+        torch.autograd.grad(weights[:, 0].sum(), args), torch.autograd.grad(expected[:, 0].sum(), args)
+    )
 
 
 def test_qhc_fusion_rejects_projections_with_hooks_or_bias():

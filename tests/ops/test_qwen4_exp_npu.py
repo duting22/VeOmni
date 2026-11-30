@@ -16,6 +16,7 @@
 
 import pytest
 import torch
+import torch.nn.functional as F
 
 from veomni.ops import resolve_op
 from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
@@ -82,3 +83,24 @@ def test_grouped_offset_norm():
     x = _bf16(1, 129, 10240)
     x[..., :2560] *= 0.125
     _compare(reference, lambda x, w: op(x, w, eps=1e-6, group_size=2560), (x, _bf16(10240)))
+
+
+@pytest.mark.parametrize("activation", [None, "silu"])
+def test_gdn_packed_causal_convolution(activation):
+    pytest.importorskip("fla_npu.ops.ascendc")
+    op = resolve_op("causal_conv1d", "standard", "fla_npu").wrapper
+    bounds = torch.tensor([0, 3, 3, 68, 129], device="npu", dtype=torch.int32)
+
+    def reference(x, w, bias):
+        parts = []
+        for segment in x.split([3, 65, 61], dim=1):
+            data = F.pad(segment.float().transpose(1, 2), (3, 0))
+            out = F.conv1d(data, w.float()[:, None], bias.float(), groups=w.size(0)).transpose(1, 2)
+            parts.append(F.silu(out) if activation else out)
+        return torch.cat(parts, dim=1).to(x.dtype)
+
+    _compare(
+        reference,
+        lambda x, w, b: op(x, w, b, bounds, activation=activation),
+        (_bf16(1, 129, 512), _bf16(512, 4), _bf16(512)),
+    )

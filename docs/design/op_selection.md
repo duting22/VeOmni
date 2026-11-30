@@ -30,7 +30,7 @@ If a field is not in this table, it is not an op-selection knob.
 | Rotary embedding | `rotary_pos_emb_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3, DeepSeek-V4, Wan) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Vision-layout full rotary embedding | `rotary_pos_emb_vision_implementation` | `eager`, `torch_npu` | `"eager"` | Same `rope/full` op with an independent model-side implementation choice |
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
-| Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
+| Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `fla_npu` (NPU) | `"fla"` (GPU) | Qwen3.5 and Qwen4-Exp GatedDeltaNet via an instance-local `VeomniOp` |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla` (SM90), `triton`, `fla_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` (GPU) | `"triton"` (GPU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack` (SM90+), `deepgemm_fp8` (SM90/SM100), `fused_npu`, `megamoe_npu`, `fused_mlu` | `"fused_triton"` (GPU), `"fused_npu"` (NPU), `fused_mlu` (MLU) | Model `__init__` via an instance-local `VeomniOp` |
@@ -549,16 +549,16 @@ model:
 | Field | GPU values | NPU value | Eager limitation |
 |---|---|---|---|
 | `rms_norm_gated_implementation` | `fla` | `fla`, `torch_npu` | HuggingFace reference implementation |
-| `causal_conv1d_implementation` | `fla` | `fla`, `triton` | No `cu_seqlens` path |
+| `causal_conv1d_implementation` | `fla` | `fla`, `triton`, `fla_npu` | No `cu_seqlens` path |
 | `chunk_gated_delta_rule_implementation` | `fla`, `flash_qla` (NVIDIA SM90-SM100) | `fla`, `triton`, `fla_npu` | No `cu_seqlens` path |
 
-The Ascend gated RMSNorm uses `torch_npu`. The Ascend causal Conv1D and gated
-delta-rule implementations are vendored MindSpeed-MM Triton kernels named
-`triton` and additionally require `triton-ascend`. The gated delta rule has a
-second Ascend backend, `fla_npu`, a fused AscendC path called through
-`fla_npu.ops.ascendc` that requires a manual `fla_npu` install. Registrations
-live in `veomni/ops/kernels/gated_delta_rule/__init__.py`; field defaults and
-allowed values are documented by `OpsImplementationConfig`.
+On Ascend, the `triton` implementations use kernels adapted from MindSpeed-MM
+and require `triton-ascend`. Causal Conv1D and the gated delta rule can each
+use `fla_npu` independently for Ascend C forward and backward kernels.
+Both require a separate installation of `fla_npu` with the `ops.ascendc`
+module. The gated delta rule also uses `triton-ascend` for Q/K normalization.
+See `veomni/ops/kernels/gated_delta_rule/__init__.py` for registrations and
+`OpsImplementationConfig` for field defaults and allowed values.
 
 ---
 

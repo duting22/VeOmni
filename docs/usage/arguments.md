@@ -958,6 +958,7 @@ Extends `TrainingArguments` with ViT / audio tower controls.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | freeze_vit | `bool` | `False` | Freeze ViT parameters during full tuning. Ignored when LoRA is enabled. |
+| freeze_ple_table | `bool` | `False` | Freeze only the Qwen4-Exp PLE n-gram embedding tables during full SFT. The tables still participate in the forward pass. LoRA ignores this setting. |
 | freeze_audio_tower | `bool` | `False` | Freeze audio tower parameters during full tuning. Ignored when LoRA is enabled. |
 | vit_lr | `float` | `1e-6` | Maximum learning rate for ViT parameters. |
 

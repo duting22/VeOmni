@@ -74,6 +74,10 @@ class VLMTrainingArguments(TrainingArguments):
         default=1e-6,
         metadata={"help": "Maximum learning rate for vit parameters."},
     )
+    freeze_ple_table: bool = field(
+        default=False,
+        metadata={"help": "Freeze Qwen4-Exp PLE n-gram tables during full tuning; ignored with LoRA."},
+    )
 
 
 @dataclass
@@ -165,6 +169,24 @@ class VLMModelRuntime(VeOmniModelRuntime):
         # LoRA setup is authoritative for trainability. It already freezes every
         # untargeted parameter, so the legacy tower flags apply only to full tuning.
         if not lora_enabled:
+            if getattr(train_args, "freeze_ple_table", False):
+                if model_config.model_type != "qwen4_exp":
+                    raise ValueError("train.freeze_ple_table is supported only for Qwen4-Exp VLM training.")
+                tables = [
+                    layer.ple.ple_embedding.ngram_embedding
+                    for layer in self.model.model.language_model.layers
+                    if layer.ple is not None
+                ]
+                if not tables:
+                    raise ValueError("No PLE tables to freeze. Check text_config.ple_layer_ids in the model config.")
+                shards = [weight for table in tables for weight in table.parameters()]
+                for weight in shards:
+                    weight.requires_grad_(False)
+                logger.info_rank0(
+                    f"Froze PLE n-gram tables in {len(tables)} layers: {len(shards)} weight shards, "
+                    f"{sum(weight.numel() for weight in shards):,} parameters."
+                )
+
             if train_args.freeze_vit:
                 if is_omni:
                     self.model.thinker.visual.requires_grad_(False)

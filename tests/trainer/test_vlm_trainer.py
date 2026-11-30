@@ -63,6 +63,31 @@ def test_freeze_vit_freezes_gemma3_vision_tower(monkeypatch):
     assert all(param.requires_grad for param in model.model.language_model.parameters())
 
 
+def test_freeze_only_qwen4_exp_ngram_tables(monkeypatch):
+    ops = make_eager_ops_config()
+    model = build_foundation_model(
+        config_path="tests/toy_config/qwen4_exp_toy/config.json",
+        weights_path=None,
+        torch_dtype="float32",
+        init_device="meta",
+        ops_implementation=ops,
+    )
+    runtime = unbuilt_runtime(
+        SimpleNamespace(lora_config=None, ops_implementation=ops),
+        cls=VLMModelRuntime,
+        train=SimpleNamespace(freeze_ple_table=True, freeze_vit=False, freeze_audio_tower=False),
+    )
+    runtime.model, runtime.model_config = model, model.config
+    monkeypatch.setattr(vlm_trainer, "get_device_type", lambda: "npu")
+    monkeypatch.setattr(vlm_trainer.helper, "print_device_mem_info", lambda *_: None)
+    runtime._freeze_model_module()
+    first = model.model.language_model.layers[0]
+    table = first.ple.ple_embedding.ngram_embedding
+    assert list(table.parameters())
+    for name, param in first.ple.named_parameters():
+        assert param.requires_grad == ("ngram_embedding" not in name), name
+
+
 def test_optimizer_uses_vit_lr_for_gemma3_vision_tower(monkeypatch):
     model = _Gemma3VLM()
     runtime = unbuilt_runtime(

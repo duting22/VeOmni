@@ -58,6 +58,22 @@ The implementation details and constraints of this Qwen4-Exp-only local
 parallel path are documented in
 [Qwen4-Exp PLE Two-Dimensional Parallelism](../../../../docs/design/qwen4_exp_ple_2d_parallelism.md).
 
+### Round-robin MoE routing for benchmarks
+
+Enable deterministic round-robin expert selection with
+`--model.force_moe_load_balance true`. This option defaults to false and
+currently supports only the `qwen4_exp` model in the VLM trainer.
+
+When every rank in an EP group routes the same number of tokens per microbatch,
+expert token counts across the group differ by at most one. If ranks route
+different numbers of tokens, group-wide expert counts can differ by more than one.
+
+Each rank constructs and caches its own expert IDs without communicating token
+counts. Each layer scores those IDs with its own gate and uses the configured
+TopK probability normalization. Both `fused_npu` and `megamoe_npu` accept the
+same assignments. Enable the option on both sides of a backend accuracy comparison.
+The optional router auxiliary loss still measures the original gate logits.
+
 Known limitations:
 
 - Cache prefill/decode, HSDP replicas of persistent PLE, NPU context

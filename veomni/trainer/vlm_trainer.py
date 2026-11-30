@@ -101,6 +101,13 @@ class VLMMModelArguments(ModelArguments):
             "veomni/utils/data_balance/balance_sorting_algo.py, SORTING_ALGO_FUNC"
         },
     )
+    force_moe_load_balance: bool = field(
+        default=False,
+        metadata={
+            "help": "Use round-robin expert IDs for Qwen4-Exp benchmarks. Equal token counts on all EP ranks "
+            "(e.g. train.pad_to_length=true) guarantee per-expert counts differ by at most one."
+        },
+    )
 
 
 @dataclass
@@ -127,6 +134,18 @@ class VLMModelRuntime(VeOmniModelRuntime):
             config_kwargs=args.model_config,
         )
         self.model_config = self.model.config
+        if args.force_moe_load_balance:
+            text_model = (
+                getattr(self.model.model, "language_model", None)
+                if self.model_config.model_type == "qwen4_exp"
+                else None
+            )
+            if not hasattr(text_model, "force_moe_load_balance"):
+                raise ValueError("model.force_moe_load_balance requires the VeOmni Qwen4-Exp VLM.")
+            text_model.force_moe_load_balance = True
+            logger.info_rank0(
+                "Using round-robin MoE routing. Use equal token counts on all EP ranks for guaranteed balance."
+            )
         self._validate_torch_compile()
 
     def _validate_torch_compile(self):

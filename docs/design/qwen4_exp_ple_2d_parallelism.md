@@ -12,6 +12,38 @@ The design keeps every PLE weight permanently sharded over two axes and routes
 only lookup requests and selected embedding vectors. It never all-gathers a
 PLE vocabulary partition during forward or backward.
 
+## Frozen tables in node-local host memory on Ascend 950
+
+The default `model.ops_implementation.ple_lookup_implementation=distributed` uses
+the HBM layout described below. For Qwen4-Exp VLM full SFT with FSDP2, enable
+`train.freeze_ple_table=true` and select `node_shared_host` to store each frozen
+n-gram table as one FP32 allocation per node. Each layer with PLE has its own
+table. Projections, convolutions and expert parallelism follow the training config.
+
+The host table path is fixed at `/dev/shm`. All torchrun workers on a node
+must share this mount. Budget
+`split_ngram_parts × padded_rows_per_shard × head_dim_per_ngram × 4` bytes per
+PLE layer, rounded to a page. The full 128-part, width-160 example needs
+190.74 GiB per node for one layer. Size the mount for the sum of the tables
+and other shared-memory users. For example, use `docker run --shm-size=256g`
+for one full-size layer and check the available space inside the container
+with `df -h /dev/shm`. The node leader reserves the space and loads
+the dense HF safetensors in chunks. Workers map the same file, register it with
+ACL in their own device contexts and keep the mapping until training ends.
+
+Each rank sorts its final, head-offset n-gram IDs on its NPU. The Triton kernel
+reads FP32 rows from that node's mapping and writes them in original token and
+head order using the requested activation dtype. A BF16 training forward thus
+retains the baseline FP32-to-BF16 conversion. PLE lookup adds no inter-rank
+collective. Any input halo exchange configured for sequence parallelism still
+occurs before the lookup.
+
+DCP saves the native padded FP32 shards once across the job, along with the
+ordinary model and optimizer state. A host-mode resume reads each shard once
+per node before enabling lookup. A frozen HBM run can also resume from this DCP,
+and a host run can resume from its frozen HBM counterpart. HF export uses the
+ordinary BF16 export convention and the logical checkpoint row count.
+
 ## Motivation
 
 The released PLE weights are approximately 95 GiB. The current implementation

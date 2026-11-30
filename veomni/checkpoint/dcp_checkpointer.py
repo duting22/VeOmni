@@ -306,6 +306,28 @@ def _apply_extra_parallel_dim(
     return state_dict
 
 
+class _FrozenHostStager:
+    """Stage mutable weights normally and borrow the immutable CPU views."""
+
+    def __init__(self, writer, frozen_keys):
+        self.writer = writer
+        self.frozen_keys = frozen_keys
+
+    @property
+    def should_synchronize_after_execute(self):
+        return self.writer.should_synchronize_after_execute
+
+    def synchronize_staging(self):
+        self.writer.synchronize_staging()
+
+    def stage(self, state):
+        mutable = dict(state["model"])
+        frozen = {key: mutable.pop(key) for key in self.frozen_keys}
+        staged = self.writer.stage({**state, "model": mutable})
+        staged["model"].update(frozen)
+        return staged
+
+
 class ModelState(Stateful):
     """A wrapper around a model to make it stateful.
 
@@ -318,9 +340,11 @@ class ModelState(Stateful):
             (already populated from ``model_path``) base params are left untouched.
     """
 
-    def __init__(self, model, trainable_only: bool = False, parallel_state=None):
+    def __init__(self, model, trainable_only: bool = False, parallel_state=None, *, loading=False):
         self.model = model
         self.trainable_only = trainable_only
+        self.host_ple = None if trainable_only else getattr(model, "_node_shared_ple", None)
+        self.loading = loading
 
         # Determine whether this is ExtraParallel+FSDP2 case
         # If so, we need to restore Para(e.g. EP)-dim before saving to DCP
@@ -342,6 +366,8 @@ class ModelState(Stateful):
             # restoring state dict should be extra parallel aware.
             model_state_dict = self.get_state_dict_with_extra_parallel_dim_preprocess(model_state_dict, "restore")
 
+        if self.host_ple is not None:
+            model_state_dict.update(self.host_ple.checkpoint_views(loading=self.loading))
         return model_state_dict
 
     @torch.no_grad()
@@ -352,11 +378,19 @@ class ModelState(Stateful):
         so that ExtraParallel-FSDP would not be confused
         """
         model_state_dict = state_dict
+        if self.host_ple is not None:
+            model_state_dict = dict(state_dict)
+            for name, target in self.host_ple.checkpoint_views(loading=True).items():
+                value = model_state_dict.pop(name)
+                if value.data_ptr() != target.data_ptr():
+                    target.copy_(value)
         if self.should_extra_parallel_aware:
             model_state_dict = self.get_state_dict_with_extra_parallel_dim_preprocess(model_state_dict, "drop")
 
         options = StateDictOptions(strict=False) if self.trainable_only else None
         set_model_state_dict(model=self.model, model_state_dict=model_state_dict, options=options)
+        if self.host_ple is not None:
+            self.host_ple.restored()
 
     def get_state_dict_with_extra_parallel_dim_preprocess(self, state_dict, action):
         return _apply_extra_parallel_dim(
@@ -1123,7 +1157,14 @@ class DistributedCheckpointer(CheckpointerBase):
             raise ValueError("Model must be provided to load a distributed checkpoint.")
 
         def _model_state() -> "ModelState":
-            return ModelState(state["model"], trainable_only=trainable_only, parallel_state=parallel_state)
+            return ModelState(
+                state["model"], trainable_only=trainable_only, parallel_state=parallel_state, loading=True
+            )
+
+        host = getattr(state["model"], "_node_shared_ple", None)
+        if host is not None and not trainable_only:
+            cls.wait_for_pending_save()
+            host.begin_restore()
 
         def _optimizer_state() -> "OptimizerState":
             return OptimizerState(
@@ -1313,11 +1354,16 @@ class DistributedCheckpointer(CheckpointerBase):
 
             cls._drain_slot(slot)
 
+            stage_kwargs = {}
+            host = getattr(save_state.get("model"), "host_ple", None)
+            if host is not None:
+                stage_kwargs["async_stager"] = _FrozenHostStager(storage_writer, tuple(host.checkpoint_views()))
             cls._save_futures[slot] = dcp.async_save(
                 state_dict=save_state,
                 storage_writer=storage_writer,
                 process_group=cls._async_process_groups[slot],
                 planner=planner,
+                **stage_kwargs,
             )
         else:
             dcp.save(

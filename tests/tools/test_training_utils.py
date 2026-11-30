@@ -220,6 +220,7 @@ def test_make_eager_ops_config_covers_every_kernel_field():
     # Non-kernel switches and selectors without an eager implementation keep their defaults.
     defaults = {
         "qat_implementation": "none",
+        "ple_lookup_implementation": "distributed",
         "rms_norm_grouped_implementation": None,
         "qhc_mixer_implementation": None,
     }

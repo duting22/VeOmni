@@ -127,6 +127,11 @@ def get_model_save_state(
     # Use flat state dict so DCP FQNs match the original HF weight_map keys
     # (e.g. "model.embed_tokens.weight" instead of "model.model.embed_tokens.weight")
     save_state = ModelState(model, parallel_state=parallel_state).state_dict()
+    host = getattr(model, "_node_shared_ple", None)
+    if host is not None:
+        for table in host.tables:
+            for key in table.views.keys() & save_state.keys():
+                save_state[key] = save_state[key][: table.logical_rows]
 
     # Convert float32 tensors to bfloat16 on a copy of the state dict,
     # so the original model parameters remain unchanged.

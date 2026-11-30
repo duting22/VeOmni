@@ -58,6 +58,18 @@ The implementation details and constraints of this Qwen4-Exp-only local
 parallel path are documented in
 [Qwen4-Exp PLE Two-Dimensional Parallelism](../../../../docs/design/qwen4_exp_ple_2d_parallelism.md).
 
+### Shared memory for frozen PLE on Ascend 950
+
+With `train.freeze_ple_table=true` and
+`model.ops_implementation.ple_lookup_implementation=node_shared_host`, VeOmni
+always creates the FP32 tables in `/dev/shm`. All ranks on a node must share
+that mount. One full-size PLE layer uses **190.74 GiB per node**, shared by
+all eight ranks. Size the mount for all PLE layers plus other shared-memory
+users. For example, for one full-size layer, pass `--shm-size=256g` to
+`docker run`. Allow sufficient host memory in the container memory limit and
+check the available space with `df -h /dev/shm` inside each training
+container before launch.
+
 ### Round-robin MoE routing for benchmarks
 
 Enable deterministic round-robin expert selection with

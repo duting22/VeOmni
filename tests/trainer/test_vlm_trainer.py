@@ -48,7 +48,7 @@ def test_get_vlm_visual_module_finds_gemma3_vision_tower():
 def test_freeze_vit_freezes_gemma3_vision_tower(monkeypatch):
     model = _Gemma3VLM()
     runtime = unbuilt_runtime(
-        SimpleNamespace(lora_config=None),
+        SimpleNamespace(lora_config=None, ops_implementation=make_eager_ops_config()),
         cls=VLMModelRuntime,
         train=SimpleNamespace(freeze_vit=True, freeze_audio_tower=False),
     )

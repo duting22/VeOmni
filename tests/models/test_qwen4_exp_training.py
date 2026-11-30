@@ -15,6 +15,7 @@
 """Qwen4-Exp routing, attention dispatch and frozen table contracts."""
 
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -22,6 +23,7 @@ from transformers import AutoConfig
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
+from veomni.checkpoint.dcp_checkpointer import _FrozenHostStager
 from veomni.models.configuration_base import as_veomni_config
 from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_npu as modeling
 from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
@@ -68,6 +70,20 @@ def test_router_uses_learned_probabilities_and_gradients(normalize, forced):
     torch.testing.assert_close(
         torch.autograd.grad(weights[:, 0].sum(), args), torch.autograd.grad(expected[:, 0].sum(), args)
     )
+
+
+def test_async_checkpoint_borrows_only_frozen_host_views():
+    key = "ple.ngram_embedding.shard_0.weight"
+    table = torch.randn(4, 8)
+    weight = torch.randn(8, 8)
+    state = {"model": {key: table, "proj.weight": weight}, "optimizer": {"step": 5}}
+    writer = Mock()
+    staged_weight = weight.clone()
+    writer.stage.return_value = {"model": {"proj.weight": staged_weight}}
+    staged = _FrozenHostStager(writer, (key,)).stage(state)
+    writer.stage.assert_called_once_with({"model": {"proj.weight": weight}, "optimizer": {"step": 5}})
+    assert staged["model"][key] is state["model"][key] is table
+    assert staged["model"]["proj.weight"] is staged_weight
 
 
 def test_qhc_fusion_rejects_projections_with_hooks_or_bias():

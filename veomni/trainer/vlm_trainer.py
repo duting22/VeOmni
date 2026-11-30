@@ -176,6 +176,7 @@ class VLMModelRuntime(VeOmniModelRuntime):
         train_args: VLMTrainingArguments = self.train_args
         model_config = self.model_config
         lora_enabled = bool(self.args.lora_config)
+        host_ple = getattr(self.args.ops_implementation, "ple_lookup_implementation", None) == "node_shared_host"
         is_omni = model_config.model_type in ("qwen2_5_omni", "qwen3_omni_moe")
         if is_omni:
             self.model.disable_talker()
@@ -188,7 +189,7 @@ class VLMModelRuntime(VeOmniModelRuntime):
         # LoRA setup is authoritative for trainability. It already freezes every
         # untargeted parameter, so the legacy tower flags apply only to full tuning.
         if not lora_enabled:
-            if getattr(train_args, "freeze_ple_table", False):
+            if getattr(train_args, "freeze_ple_table", False) and not host_ple:
                 if model_config.model_type != "qwen4_exp":
                     raise ValueError("train.freeze_ple_table is supported only for Qwen4-Exp VLM training.")
                 tables = [
@@ -227,6 +228,21 @@ class VLMModelRuntime(VeOmniModelRuntime):
                     getattr(self.model.thinker.audio_tower, "proj1", None) or self.model.thinker.audio_tower.proj
                 )
                 audio_proj.requires_grad_(True)
+
+        if host_ple:
+            if model_config.model_type != "qwen4_exp" or lora_enabled or not train_args.freeze_ple_table:
+                raise ValueError("node_shared_host requires Qwen4-Exp full SFT with train.freeze_ple_table=true")
+            if self.args.accelerator.fsdp_config.fsdp_mode != "fsdp2":
+                raise ValueError("node_shared_host requires FSDP2")
+            if not self.skip_hf_weight_load and not self.weights_path:
+                raise ValueError("node_shared_host requires dense HF weights or a complete DCP resume")
+            from ..models.transformers.qwen4_exp.host_ple import initialize_host_ple
+
+            initialize_host_ple(self.model, None if self.skip_hf_weight_load else self.weights_path)
+            tables = self.model._node_shared_ple.tables
+            logger.info_rank0(
+                f"Mapped {len(tables)} frozen PLE tables per node, {sum(t.nbytes for t in tables):,} FP32 bytes."
+            )
 
         pretty_print_trainable_parameters(self.model)
         helper.print_device_mem_info("VRAM usage after building model")
@@ -443,4 +459,10 @@ class VLMTrainer:
 
         synchronize()
 
+        host = getattr(self.base.model.model, "_node_shared_ple", None)
+        if host is not None:
+            from ..checkpoint.dcp_checkpointer import DistributedCheckpointer
+
+            DistributedCheckpointer.wait_for_pending_save()
+            host.close()
         self.base.destroy_distributed()

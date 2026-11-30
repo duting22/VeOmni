@@ -1734,6 +1734,12 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         self.split_ngram_parts = config.split_ngram_parts
         self.rows_per_checkpoint_shard = padded_vocab_size // self.split_ngram_parts
         self.padded_rows_per_shard = math.ceil(self.rows_per_checkpoint_shard / vocab_divisor) * vocab_divisor
+        if getattr(getattr(config, "ops_config", None), "ple_lookup_implementation", None) == "node_shared_host":
+            self.host_lookup = VeomniOp("ple_lookup", "standard", "node_shared_host")
+            self.host_table = None
+            self.host_width = head_dim_per_ngram
+            self.ngram_embedding = nn.ModuleDict()
+            return
         self.ngram_embedding = nn.ModuleDict(
             {
                 f"shard_{shard_idx}": nn.Embedding(
@@ -1978,6 +1984,10 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             blocks.append(ngram_ids + head_offsets.view(1, 1, -1))
 
         ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
+        if getattr(self, "host_lookup", None) is not None:
+            if self.host_table is None:
+                raise RuntimeError("The node-shared PLE table has not been loaded.")
+            return self.host_lookup(ngram_ids, table=self.host_table, output_dtype=output_dtype).flatten(-2)
         original_shape = ngram_ids.shape
         flat_ids = ngram_ids.reshape(-1)
         shard_ids = torch.div(flat_ids, self.rows_per_checkpoint_shard, rounding_mode="floor")
@@ -4275,7 +4285,8 @@ class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin)
         # --- Patch.1: Register the VeOmni PLE ExtraParallel plan. ---
         from ..parallel_plan import get_parallel_plan as _get_parallel_plan
 
-        return _get_parallel_plan()
+        ops = getattr(self.config.text_config, "ops_config", None)
+        return _get_parallel_plan(host_ple=getattr(ops, "ple_lookup_implementation", None) == "node_shared_host")
         # --- Patch.1 ---
 
 

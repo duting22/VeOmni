@@ -63,6 +63,7 @@ Our guiding principles when building VeOmni are:
 ### Quick Start
   - [Installation](https://veomni.readthedocs.io/en/latest/get_started/installation/install.html)
   - [Quick Start with Qwen3](https://veomni.readthedocs.io/en/latest/examples/qwen3.html)
+  - Qwen4-Exp frozen PLE on Ascend 950 uses a fixed `/dev/shm` path in `node_shared_host` mode. Allow 190.74 GiB per node for one full-size FP32 table, plus room for other shared-memory users. [Container setup](veomni/models/transformers/qwen4_exp/README.md#shared-memory-for-frozen-ple-on-ascend-950)
 
 
 ## ✏️ Supported Models

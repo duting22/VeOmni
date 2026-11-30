@@ -236,6 +236,11 @@ Unsupported hardware, missing dependencies and compilation errors raise without 
 See [op selection](../../docs/design/op_selection.md#qwen4-exp-grouped-rmsnorm-and-qhc)
 for configuration and validation requirements.
 
+Qwen4-Exp VLM full SFT can bind frozen PLE lookup to `node_shared_host` on
+Ascend 950. The runtime maps the FP32 tables before FSDP2 wrapping. ModelState
+saves each checkpoint shard once across the job and restores it once per node.
+See [frozen table layout](../../docs/design/qwen4_exp_ple_2d_parallelism.md#frozen-tables-in-node-local-host-memory-on-ascend-950).
+
 The public configuration field remains `model.ops_implementation`. Trainer and
 inference entry points pass it to the model builder as
 `ops_implementation`; changing the config field would break existing CLI

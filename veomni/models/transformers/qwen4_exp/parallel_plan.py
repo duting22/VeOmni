@@ -12,7 +12,7 @@ class Qwen4ExpParallelPlan(ParallelPlan):
         return super().apply(model, meshes)
 
 
-def get_parallel_plan():
+def get_parallel_plan(*, host_ple=False):
     """Shard PLE tables over ``ple`` and routed experts over ``ep``.
 
     PLE uses row sharding over ``ple`` and a persistent column shard over the
@@ -28,6 +28,8 @@ def get_parallel_plan():
         "model.language_model.layers.*.mlp.experts.gate_up_proj": Shard(0),
         "model.language_model.layers.*.mlp.experts.down_proj": Shard(0),
     }
+    if host_ple:
+        return Qwen4ExpParallelPlan(extra_parallel_plan={"ep": ep_plan})
     persistent_modules = {
         "ple": {"model.language_model.layers.*.ple.ple_embedding": 1},
     }

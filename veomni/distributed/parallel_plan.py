@@ -167,6 +167,15 @@ class ParallelPlan:
                             para_name=para, para_fsdp_mesh=para_fsdp_mesh, placement=Replicate(), fqn=fqn
                         )
 
+        # A globally active mesh may have no model-owned parameters (e.g. frozen host PLE with EP1).
+        if not fqn2spec_info:
+            for para, mesh in extra_parallel_fsdp_device_mesh.items():
+                if mesh is not None:
+                    for fqn, param in model.named_parameters():
+                        param.spec_info = SpecInfo(para_name=para, para_fsdp_mesh=mesh, placement=Replicate(), fqn=fqn)
+                        fqn2spec_info[fqn] = param.spec_info
+                    break
+
         for fqn, param in model.named_parameters():
             assert hasattr(param, "spec_info"), f"Internal Error: {fqn=} with {param=} is omitted"
 

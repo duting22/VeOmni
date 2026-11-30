@@ -1,6 +1,8 @@
 model:
   model_path: Qwen/Qwen3.8-Flash-Next
   ops_implementation:
+    # Ascend 950 frozen VLM SFT can select node_shared_host with train.freeze_ple_table=true.
+    ple_lookup_implementation: distributed
     attn_implementation: sdpa
     moe_implementation: fused_triton
   accelerator:

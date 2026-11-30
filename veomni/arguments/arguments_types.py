@@ -1479,6 +1479,11 @@ class OpsImplementationConfig:
     backend; its NPU default is ``"eager"``.
     """
 
+    ple_lookup_implementation: Literal["distributed", "node_shared_host"] = field(
+        default="distributed",
+        metadata={"help": "Frozen Qwen4-Exp PLE lookup: HBM shards or one FP32 host table per Ascend 950 node."},
+    )
+
     attn_implementation: Optional[
         Literal[
             "eager",
@@ -1812,6 +1817,7 @@ class OpsImplementationConfig:
         resolution — not duplicated here.
         """
         for field_name, allowed in (
+            ("ple_lookup_implementation", ("distributed", "node_shared_host")),
             ("rms_norm_grouped_implementation", (None, "eager", "triton")),
             ("qhc_implementation", ("eager", "triton", "ascendc")),
             ("qhc_mixer_implementation", (None, "eager", "triton", "ascendc")),

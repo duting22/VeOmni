@@ -46,6 +46,7 @@ class Qwen4ExpCheckpointTensorConverter:
         self.split_ngram_parts = split_ngram_parts
         self.shard_row_divisor = shard_row_divisor
         self.ignored_mtp_tensors = 0
+        self.host_keys = set()
 
     def can_handle(self, name: str) -> bool:
         return _MTP_PATTERN.search(name) is not None or _PLE_SHARD_PATTERN.match(name) is not None
@@ -76,13 +77,14 @@ class Qwen4ExpCheckpointTensorConverter:
         return _PLE_SHARD_PATTERN.match(name) is not None
 
     def should_skip_without_loading(self, name: str) -> bool:
-        """The streaming loader can discard unsupported MTP tensors by key."""
-        return _MTP_PATTERN.search(name) is not None
+        """Skip MTP and shards already populated in the node-local host mapping."""
+        return name in self.host_keys or _MTP_PATTERN.search(name) is not None
 
     def record_skip_without_loading(self, name: str) -> None:
         if not self.should_skip_without_loading(name):
             raise ValueError(f"Qwen4-Exp cannot skip checkpoint tensor without loading: {name}")
-        self.ignored_mtp_tensors += 1
+        if name not in self.host_keys:
+            self.ignored_mtp_tensors += 1
 
     def finalize(self) -> List[ConvertedCheckpointTensor]:
         if self.ignored_mtp_tensors:
@@ -97,10 +99,14 @@ class Qwen4ExpCheckpointTensorConverter:
 def create_qwen4_exp_checkpoint_tensor_converter(model):
     """Create the converter for a top-level or standalone Qwen4-Exp model."""
     config = getattr(model.config, "text_config", model.config)
-    return Qwen4ExpCheckpointTensorConverter(
+    converter = Qwen4ExpCheckpointTensorConverter(
         split_ngram_parts=config.split_ngram_parts,
         shard_row_divisor=config.make_ngram_vocab_size_divisible_by,
     )
+    host = getattr(model, "_node_shared_ple", None)
+    if host is not None:
+        converter.host_keys = {name for table in host.tables for name in table.views}
+    return converter
 
 
 def convert_qwen4_exp_fqn_to_index_mapping(fqn_to_index_mapping: Dict[str, int]) -> Dict[str, int]:

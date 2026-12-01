@@ -2965,7 +2965,7 @@
 
 
  @auto_docstring
-@@ -1970,11 +3385,12 @@
+@@ -1970,11 +3385,13 @@
 
      def __init__(self, config):
          super().__init__(config)
@@ -2977,17 +2977,24 @@
 +        # --- Patch.1: Build local patched submodels instead of AutoModel ---
 +        # VeOmni patches are retained inside the VLM wrapper. ---
 +        self.visual = Qwen4ExpVisionModel._from_config(config.vision_config)
++        self.skip_video_dummy = False
 +        self.language_model = Qwen4ExpTextModel._from_config(config.text_config)
 +        # --- Patch.1 ---
 +        self.rope_deltas = None
          self.post_init()
 
      def get_vision_position_ids(
-@@ -2260,53 +3676,237 @@
+@@ -2260,53 +3677,243 @@
          mm_token_type_ids: torch.IntTensor | None = None,
          **kwargs: Unpack[TransformersKwargs],
      ) -> tuple | Qwen4ExpModelOutputWithPast:
 +        parallel_state = get_parallel_state()
++        skip_video_dummy = self.skip_video_dummy and self.training and parallel_state.fsdp_enabled
++        if skip_video_dummy and pixel_values_videos is not None:
++            raise ValueError(
++                "model.skip_video_dummy requires video-free microbatches on every rank. "
++                f"Rank {parallel_state.global_rank} received video patches with shape {tuple(pixel_values_videos.shape)}."
++            )
 +        sp_enabled, sp_group, _, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
 +        if sp_enabled and past_key_values is not None:
 +            raise NotImplementedError("Qwen4-Exp does not support cache prefill or decode under Ulysses/CP.")
@@ -3103,7 +3110,7 @@
 +            video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
 +            inputs_embeds = inputs_embeds.masked_scatter(video_mask.unsqueeze(-1), video_embeds)
 +            # --- Patch.6 ---
-+        elif get_parallel_state().fsdp_enabled:
++        elif parallel_state.fsdp_enabled and not skip_video_dummy:
 +            # --- Patch.3: Touch the vision path for FSDP when videos are absent. ---
 +            with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
 +                fake_embeds = self.visual.dummy_forward().pooler_output.mean() * 0.0
@@ -3252,7 +3259,7 @@
          outputs = self.language_model(
              input_ids=None,
              position_ids=position_ids,
-@@ -2316,11 +3916,7 @@
+@@ -2316,11 +3923,7 @@
              ple_input_ids=ple_input_ids,
              **kwargs,
          )
@@ -3265,7 +3272,7 @@
 
 
  @auto_docstring
-@@ -2337,6 +3933,27 @@
+@@ -2337,6 +3940,27 @@
      aux_loss: torch.FloatTensor | None = None
 
 
@@ -3293,7 +3300,7 @@
  @auto_docstring
  class Qwen4ExpForConditionalGeneration(Qwen4ExpPreTrainedModel, GenerationMixin):
      _tied_weights_keys = {"lm_head.weight": "model.language_model.embed_tokens.weight"}
-@@ -2346,11 +3963,23 @@
+@@ -2346,11 +3970,23 @@
 
      _fsdp_plan = {"lm_head": "keep_full_weight"}
 
@@ -3318,7 +3325,7 @@
          self.post_init()
 
      @auto_docstring
-@@ -2396,47 +4025,10 @@
+@@ -2396,47 +4032,10 @@
          mm_token_type_ids: torch.IntTensor | None = None,
          logits_to_keep: int | torch.Tensor = 0,
          **kwargs: Unpack[TransformersKwargs],
@@ -3370,7 +3377,7 @@
          outputs = self.model(
              input_ids=input_ids,
              pixel_values=pixel_values,
-@@ -2448,33 +4040,64 @@
+@@ -2448,33 +4047,64 @@
              attention_mask=attention_mask,
              past_key_values=past_key_values,
              inputs_embeds=inputs_embeds,
@@ -3450,7 +3457,7 @@
              loss=loss,
              aux_loss=aux_loss,
              logits=logits,
-@@ -2483,6 +4106,7 @@
+@@ -2483,6 +4113,7 @@
              attentions=outputs.attentions,
              rope_deltas=outputs.rope_deltas,
              router_logits=outputs.router_logits,
@@ -3458,7 +3465,7 @@
          )
 
      def _prepare_position_ids_for_generation(self, inputs_tensor, model_kwargs):
-@@ -2696,6 +4320,33 @@
+@@ -2696,6 +4327,33 @@
          }
          return causal_mask_mapping
 

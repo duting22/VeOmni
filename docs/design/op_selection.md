@@ -33,6 +33,7 @@ If a field is not in this table, it is not an op-selection knob.
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `fla_npu` (NPU) | `"fla"` (GPU) | Qwen3.5 and Qwen4-Exp GatedDeltaNet via an instance-local `VeomniOp` |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla` (SM90), `triton`, `fla_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
+| Packed GDN metadata reuse | `gdn_reuse_packed_metadata` | `false`, `true` | `false` | Qwen4-Exp packed NPU training without sequence parallelism |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` (GPU) | `"triton"` (GPU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack` (SM90+), `deepgemm_fp8` (SM90/SM100), `fused_npu`, `megamoe_npu`, `fused_mlu` | `"fused_triton"` (GPU), `"fused_npu"` (NPU), `fused_mlu` (MLU) | Model `__init__` via an instance-local `VeomniOp` |
 | QAT recipe | `qat_implementation` | `none`, `fp8_blockwise` (DeepSeek-V4, SM90+) | `"none"` | Model `__init__` stores `self.qat_implementation`; patched helpers consume that bound recipe |
@@ -560,6 +561,12 @@ Both require a separate installation of `fla_npu` with the `ops.ascendc`
 module. The gated delta rule also uses `triton-ascend` for Q/K normalization.
 See `veomni/ops/kernels/gated_delta_rule/__init__.py` for registrations and
 `OpsImplementationConfig` for field defaults and allowed values.
+
+By default, each GDN layer prepares its own packed layouts. During packed NPU
+training without sequence parallelism, set
+`--model.ops_implementation.gdn_reuse_packed_metadata=true` to prepare
+convolution layouts for `triton` or `fla_npu` and chunk indices for `fla_npu`
+once per microbatch and reuse them during recomputation.
 
 ---
 

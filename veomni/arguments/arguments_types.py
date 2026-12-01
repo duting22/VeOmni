@@ -1640,6 +1640,10 @@ class OpsImplementationConfig:
             "A non-eager value on hardware without a matching backend raises when the model resolves its kernel."
         },
     )
+    gdn_reuse_packed_metadata: bool = field(
+        default=False,
+        metadata={"help": "Reuse packed sequence layouts across Qwen4-Exp GDN layers and recomputation on NPU."},
+    )
     qsa_attention_implementation: Literal["eager", "tilelang", "torch_npu"] = field(
         default="eager",
         metadata={

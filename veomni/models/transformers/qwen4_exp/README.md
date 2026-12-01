@@ -86,6 +86,14 @@ TopK probability normalization. Both `fused_npu` and `megamoe_npu` accept the
 same assignments. Enable the option on both sides of a backend accuracy comparison.
 The optional router auxiliary loss still measures the original gate logits.
 
+### Skip the video dummy for video-free SFT
+
+Enable `--model.skip_video_dummy true` when all microbatches across the FSDP
+group are video-free. Ranks may receive images or text alone in the same
+microbatch. Each rank still calls the vision tower once, with real images on
+image-text ranks and the image dummy on text-only ranks. This Qwen4-Exp option
+defaults to false. Keep the default for datasets that can produce video inputs.
+
 Known limitations:
 
 - Cache prefill/decode, HSDP replicas of persistent PLE, NPU context

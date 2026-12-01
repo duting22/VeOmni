@@ -251,6 +251,7 @@ def qwen4_exp_model_init_patched(self, config):
     # --- Patch.1: Build local patched submodels instead of AutoModel ---
     # VeOmni patches are retained inside the VLM wrapper. ---
     self.visual = Qwen4ExpVisionModel._from_config(config.vision_config)
+    self.skip_video_dummy = False
     self.language_model = Qwen4ExpTextModel._from_config(config.text_config)
     # --- Patch.1 ---
     self.rope_deltas = None
@@ -2228,6 +2229,12 @@ def qwen4_exp_model_forward_patched(
     **kwargs: Unpack[TransformersKwargs],
 ) -> tuple | Qwen4ExpModelOutputWithPast:
     parallel_state = get_parallel_state()
+    skip_video_dummy = self.skip_video_dummy and self.training and parallel_state.fsdp_enabled
+    if skip_video_dummy and pixel_values_videos is not None:
+        raise ValueError(
+            "model.skip_video_dummy requires video-free microbatches on every rank. "
+            f"Rank {parallel_state.global_rank} received video patches with shape {tuple(pixel_values_videos.shape)}."
+        )
     sp_enabled, sp_group, _, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
     if sp_enabled and past_key_values is not None:
         raise NotImplementedError("Qwen4-Exp does not support cache prefill or decode under Ulysses/CP.")
@@ -2342,7 +2349,7 @@ def qwen4_exp_model_forward_patched(
         video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
         inputs_embeds = inputs_embeds.masked_scatter(video_mask.unsqueeze(-1), video_embeds)
         # --- Patch.6 ---
-    elif get_parallel_state().fsdp_enabled:
+    elif parallel_state.fsdp_enabled and not skip_video_dummy:
         # --- Patch.3: Touch the vision path for FSDP when videos are absent. ---
         with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
             fake_embeds = self.visual.dummy_forward().pooler_output.mean() * 0.0

@@ -108,6 +108,12 @@ class VLMMModelArguments(ModelArguments):
             "(e.g. train.pad_to_length=true) guarantee per-expert counts differ by at most one."
         },
     )
+    skip_video_dummy: bool = field(
+        default=False,
+        metadata={
+            "help": "Skip the Qwen4-Exp video dummy during FSDP training on video-free microbatches across all ranks."
+        },
+    )
 
 
 @dataclass
@@ -134,6 +140,12 @@ class VLMModelRuntime(VeOmniModelRuntime):
             config_kwargs=args.model_config,
         )
         self.model_config = self.model.config
+        if args.skip_video_dummy:
+            backbone = getattr(self.model, "model", None)
+            if self.model_config.model_type != "qwen4_exp" or not hasattr(backbone, "skip_video_dummy"):
+                raise ValueError("model.skip_video_dummy requires the VeOmni Qwen4-Exp VLM.")
+            backbone.skip_video_dummy = True
+            logger.info_rank0("Skipping the video dummy during FSDP training on video-free microbatches.")
         if args.force_moe_load_balance:
             text_model = (
                 getattr(self.model.model, "language_model", None)

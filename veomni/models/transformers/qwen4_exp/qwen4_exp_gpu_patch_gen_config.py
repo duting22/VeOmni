@@ -74,6 +74,7 @@ from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
 from veomni.models.transformers.qwen4_exp.qsa_metadata import PreparedQSAMetadata, prepare_qsa_metadata
 from veomni.models.utils.moe_utils import merged_experts_act_fn_forward
 from veomni.ops import VeomniOp
+from veomni.ops.kernels.gated_delta_rule.packed_metadata import PackedGDNMetadata
 from veomni.ops.kernels.swiglu_mlp import has_plain_linear_projections
 from veomni.patchgen.patch_spec import PatchConfig
 from veomni.utils import logging
@@ -192,6 +193,7 @@ config.add_import(
 )
 config.add_import("veomni.distributed.sequence_parallel.gdn_exchange", names=["coalesced_gather_aligned"])
 config.add_import("veomni.ops", names=["VeomniOp"])
+config.add_import("veomni.ops.kernels.gated_delta_rule.packed_metadata", names=["PackedGDNMetadata"])
 config.add_import("veomni.models.transformers.qwen4_exp.qhc_fusion", names=["validate_qhc_modules"])
 config.add_import("veomni.ops.kernels.swiglu_mlp", names=["has_plain_linear_projections"])
 config.add_import("veomni.models.utils.moe_utils", names=["merged_experts_act_fn_forward"])
@@ -253,6 +255,21 @@ def qwen4_exp_model_init_patched(self, config):
     # --- Patch.1 ---
     self.rope_deltas = None
     self.post_init()
+
+
+@config.add_helper
+def _qwen4_exp_prepare_packed_gdn(text_model, inputs, cu_seqlens, sp_enabled, cache_active):
+    """Prepare the layouts consumed by GDN layers in a non-sharded packed NPU training forward."""
+    if inputs.device.type != "npu" or not text_model.training or cu_seqlens is None or sp_enabled or cache_active:
+        return None
+    if "linear_attention" not in text_model.config.layer_types:
+        return None
+    ops = text_model.config.ops_config
+    conv_impl = ops.causal_conv1d_implementation
+    chunk_impl = ops.chunk_gated_delta_rule_implementation
+    if conv_impl not in ("triton", "fla_npu") and chunk_impl != "fla_npu":
+        return None
+    return PackedGDNMetadata(cu_seqlens, inputs.shape[0], inputs.shape[1], inputs.device, conv_impl, chunk_impl)
 
 
 @config.add_helper
@@ -400,6 +417,7 @@ def qwen4_exp_gated_deltanet_forward_patched(
     attention_mask: torch.Tensor | None = None,
     cu_seq_lens_q: torch.Tensor | None = None,
     packed_seq_lens: list[int] | tuple[int, ...] | None = None,
+    gdn_metadata: PackedGDNMetadata | None = None,
     **kwargs: Unpack[TransformersKwargs],
 ):
     # --- Patch.1 ---
@@ -415,7 +433,9 @@ def qwen4_exp_gated_deltanet_forward_patched(
     # The trainer moves cu_seq_lens_q onto the device, so deriving the lengths
     # here would sync GPU->CPU once per layer; the model forward exports the
     # list once and threads it through kwargs instead.
-    if cu_seq_lens_q is None:
+    if gdn_metadata is not None:
+        packed_seq_lens = gdn_metadata.lengths
+    elif cu_seq_lens_q is None:
         packed_seq_lens = None
     else:
         sequence_length = seq_len * sp_size if sp_enabled else seq_len
@@ -539,14 +559,22 @@ def qwen4_exp_gated_deltanet_forward_patched(
                     dim=1,
                 )
             else:
+                conv_bounds = cu_seq_lens_q
+                conv_kwargs = {}
+                if gdn_metadata is not None:
+                    if gdn_metadata.conv_device_bounds is not None:
+                        conv_bounds = gdn_metadata.conv_device_bounds
+                    if gdn_metadata.conv_layout is not None:
+                        conv_kwargs["packed_layout"] = gdn_metadata.conv_layout
                 mixed_qkv = self.veomni_causal_conv1d(
                     mixed_qkv,
                     conv_weight,
                     self.conv1d.bias,
-                    cu_seq_lens_q,
+                    conv_bounds,
                     activation=self.activation,
                     seq_idx=None,
                     backend="triton",
+                    **conv_kwargs,
                 )
         elif use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
             mixed_qkv = mixed_qkv.transpose(1, 2)
@@ -596,6 +624,9 @@ def qwen4_exp_gated_deltanet_forward_patched(
 
     recurrent_state = cache_params.layers[self.layer_idx].recurrent_states[0] if use_precomputed_states else None
     if sp_enabled or (packed_seq_lens is not None and self.veomni_chunk_gated_delta_rule.impl != "eager"):
+        chunk_kwargs = {}
+        if gdn_metadata is not None and gdn_metadata.chunk_indices_list is not None:
+            chunk_kwargs["packed_metadata"] = gdn_metadata
         core_attn_out, last_recurrent_state = self.veomni_chunk_gated_delta_rule(
             query,
             key,
@@ -606,6 +637,7 @@ def qwen4_exp_gated_deltanet_forward_patched(
             cu_seq_lens_q,
             output_final_state=False,
             use_qk_l2norm_in_kernel=True,
+            **chunk_kwargs,
         )
     elif packed_seq_lens is not None:
         # Eager has no varlen path, so run each packed segment on its own.
@@ -1647,6 +1679,7 @@ def qwen4_exp_text_decoder_layer_forward_patched(
     ple_packed_boundary_indices: torch.Tensor | None = None,
     qsa_metadata: PreparedQSAMetadata | None = None,
     round_robin_ids: torch.Tensor | None = None,
+    gdn_metadata: PackedGDNMetadata | None = None,
     **kwargs: Unpack[TransformersKwargs],
 ) -> torch.FloatTensor:
     # --- Patch.1: Thread the packed boundaries into the PLE token mixers. ---
@@ -1677,6 +1710,7 @@ def qwen4_exp_text_decoder_layer_forward_patched(
             attention_mask=conv_mask,
             cu_seq_lens_q=cu_seq_lens_q,
             packed_seq_lens=packed_seq_lens,
+            gdn_metadata=gdn_metadata,
             **kwargs,
         )
     else:
@@ -1769,12 +1803,26 @@ def qwen4_exp_text_model_forward_patched(
     # once for direct TextModel callers (external inference, unit tests).
     packed_seq_lens = kwargs.pop("packed_seq_lens", None)
     cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
-    if cu_seq_lens_q is not None and packed_seq_lens is None:
+    cache_active = bool(use_cache or past_key_values is not None)
+    gdn_metadata = kwargs.pop("gdn_metadata", None)
+    if cache_active:
+        # TextModel resolves use_cache from its config even when the VLM caller omits it.
+        gdn_metadata = None
+    elif gdn_metadata is None:
+        gdn_metadata = _qwen4_exp_prepare_packed_gdn(self, inputs_embeds, cu_seq_lens_q, sp_enabled, cache_active)
+    if gdn_metadata is not None:
+        if (
+            packed_seq_lens is not None
+            and packed_seq_lens is not gdn_metadata.lengths
+            and tuple(packed_seq_lens) != gdn_metadata.lengths
+        ):
+            raise ValueError("packed_seq_lens disagrees with the GDN document boundaries.")
+        packed_seq_lens = gdn_metadata.lengths
+    elif cu_seq_lens_q is not None and packed_seq_lens is None:
         sequence_length = inputs_embeds.shape[1] * sp_size if sp_enabled else inputs_embeds.shape[1]
         packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
             cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], sequence_length
         )
-    cache_active = bool(use_cache or past_key_values is not None)
     cached_single_segment = cache_active and packed_seq_lens is not None and len(packed_seq_lens) == 1
     if cache_active and self.config.ple_layer_ids and cu_seq_lens_q is not None and not cached_single_segment:
         raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
@@ -1915,6 +1963,7 @@ def qwen4_exp_text_model_forward_patched(
             past_key_values=past_key_values,
             ple_input_ids=ple_input_ids,
             packed_seq_lens=packed_seq_lens,
+            gdn_metadata=gdn_metadata,
             ple_packed_positions=ple_packed_positions,
             ple_packed_boundary_indices=ple_packed_boundary_indices,
             qsa_metadata=qsa_metadata,
@@ -2368,9 +2417,20 @@ def qwen4_exp_model_forward_patched(
     # moves cu_seq_lens_q onto the device, so deriving lengths per layer would
     # sync GPU->CPU once per layer; derive them here once and thread the list
     # through lm_kwargs for all layers to reuse.
-    packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
-        cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], global_sequence_length
+    gdn_metadata = _qwen4_exp_prepare_packed_gdn(
+        self.language_model,
+        inputs_embeds,
+        cu_seq_lens_q,
+        sp_enabled,
+        bool(kwargs.get("use_cache") or past_key_values is not None),
     )
+    if gdn_metadata is None:
+        packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
+            cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], global_sequence_length
+        )
+    else:
+        lm_kwargs["gdn_metadata"] = gdn_metadata
+        packed_seq_lens = gdn_metadata.lengths
     lm_kwargs["packed_seq_lens"] = packed_seq_lens
     # --- Patch.7 ---
     # the final shape passed to language_model is [4, B, S_local]

@@ -32,6 +32,8 @@ from torch import Tensor
 
 from .....registry import SavedState
 from ...optional import optional_tensor, unused_like
+from ...packed_metadata import PackedGDNMetadata
+from ...packed_metadata import prepare_chunk_indices_list as _prepare_chunk_indices_list
 
 
 _DEFAULT_VARLEN_CHUNK_SIZES = (16, 32, 64, 128, 608 * 2)
@@ -112,21 +114,6 @@ def _prepare_chunk_indices(cu_seqlens: Tensor, chunk_size: int) -> Tensor:
     if seq_ids.numel() == 0:
         return cu_seqlens.new_empty((0, 2))
     return torch.stack([seq_ids, chunk_ids], 1)
-
-
-def _prepare_chunk_indices_list(cu_seqlens: list[int] | Tensor, chunk_size: int) -> list[int]:
-    """Build the flattened host-side sequence and chunk index table."""
-    if isinstance(cu_seqlens, Tensor):
-        cu_seqlens = [int(x) for x in cu_seqlens.detach().cpu().tolist()]
-
-    indices: list[int] = []
-    for seq_idx in range(len(cu_seqlens) - 1):
-        length = int(cu_seqlens[seq_idx + 1]) - int(cu_seqlens[seq_idx])
-        if length <= 0:
-            continue
-        for chunk_idx in range((length + chunk_size - 1) // chunk_size):
-            indices.extend([seq_idx, chunk_idx])
-    return indices
 
 
 def _as_int_list(value: list[int] | Tensor | None) -> list[int] | None:
@@ -380,6 +367,7 @@ def forward(
     chunk_indices: object = None,
     chunk_indices_list: object = None,
     scale: float | None = None,
+    packed_metadata: PackedGDNMetadata | None = None,
 ) -> tuple[tuple[Tensor, Tensor], SavedState]:
     """AscendC fused chunk gated delta rule. Layout is FLA ``[B, T, H, D]``.
 
@@ -445,14 +433,18 @@ def forward(
 
     cu_opt = optional_tensor(cu_seqlens)
     if cu_opt is not None:
-        cu_opt, cu_seqlens_list, chunk_indices, chunk_indices_list = _ensure_varlen_metadata(
-            g,
-            cu_opt,
-            chunk_size,
-            cu_seqlens_list=cu_seqlens_list,
-            chunk_indices=chunk_indices,
-            chunk_indices_list=chunk_indices_list,
-        )
+        if packed_metadata is not None:
+            cu_seqlens_list = packed_metadata.bounds
+            chunk_indices_list = packed_metadata.chunk_indices_list
+        else:
+            cu_opt, cu_seqlens_list, chunk_indices, chunk_indices_list = _ensure_varlen_metadata(
+                g,
+                cu_opt,
+                chunk_size,
+                cu_seqlens_list=cu_seqlens_list,
+                chunk_indices=chunk_indices,
+                chunk_indices_list=chunk_indices_list,
+            )
         if query_h.shape[0] != 1:
             raise ValueError(
                 f"The batch size is expected to be 1 rather than {query_h.shape[0]} when using cu_seqlens. "

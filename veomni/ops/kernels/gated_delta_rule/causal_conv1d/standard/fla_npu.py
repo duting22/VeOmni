@@ -23,13 +23,14 @@ from torch import Tensor
 
 from .....registry import SavedState
 from ...optional import optional_tensor, unused_like
+from ...packed_metadata import ConvSequenceLayout
 
 
 @dataclass(frozen=True)
 class _Meta:
     """Per-forward document offsets and the activation to differentiate."""
 
-    bounds: list[int]
+    layout: ConvSequenceLayout
     activation_mode: int
 
 
@@ -51,19 +52,20 @@ def _sequence_bounds(x: Tensor, cu_seqlens: Tensor | None) -> list[int]:
     return [0, *(b for a, b in zip(bounds, bounds[1:]) if b > a)]
 
 
-def _convolve(x: Tensor, weight: Tensor, bias: Tensor | None, bounds: list[int], activation_mode: int) -> Tensor:
+def _convolve(
+    x: Tensor, weight: Tensor, bias: Tensor | None, layout: ConvSequenceLayout, activation_mode: int
+) -> Tensor:
     from fla_npu.ops.ascendc import npu_causal_conv1d
 
-    num_seqs = len(bounds) - 1
     width, channels = weight.shape
     return npu_causal_conv1d(
         x=x,
         weight=weight,
         bias=bias,
-        conv_states=x.new_zeros((num_seqs, width - 1, channels)),
-        query_start_loc=bounds,
-        cache_indices=list(range(num_seqs)),
-        initial_state_mode=[0] * num_seqs,
+        conv_states=x.new_zeros((len(layout.cache_indices), width - 1, channels)),
+        query_start_loc=layout.bounds,
+        cache_indices=layout.cache_indices,
+        initial_state_mode=layout.initial_state_mode,
         activation_mode=activation_mode,
     )
 
@@ -77,6 +79,7 @@ def forward(
     activation: str | None = "silu",
     seq_idx: Tensor | None = None,
     backend: str | None = None,
+    packed_layout: ConvSequenceLayout | None = None,
 ) -> tuple[Tensor, SavedState]:
     """Map [B,T,D] and depthwise [D,W] weights to the native packed layout."""
     del seq_idx, backend
@@ -85,16 +88,17 @@ def forward(
     if x.ndim != 3 or weight.ndim != 2 or x.size(-1) != weight.size(0):
         raise ValueError("AscendC causal conv1d expects x[B,T,D] and weight[D,W].")
 
-    bounds = _sequence_bounds(x, optional_tensor(cu_seqlens))
+    if packed_layout is None:
+        packed_layout = ConvSequenceLayout.from_bounds(_sequence_bounds(x, optional_tensor(cu_seqlens)))
     activation_mode = int(activation is not None)
     x = x.contiguous()
     weight_wd = weight.T.contiguous()
     bias = optional_tensor(bias)
     if bias is not None:
         bias = bias.contiguous()
-    out = _convolve(x.flatten(0, 1), weight_wd, bias, bounds, activation_mode)
+    out = _convolve(x.flatten(0, 1), weight_wd, bias, packed_layout, activation_mode)
     tensors = (x, weight_wd, bias if bias is not None else unused_like(weight))
-    return out.view_as(x), SavedState(tensors, _Meta(bounds, activation_mode))
+    return out.view_as(x), SavedState(tensors, _Meta(packed_layout, activation_mode))
 
 
 def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor | None, ...]:
@@ -107,13 +111,13 @@ def backward(grad_output: Tensor, saved: SavedState) -> tuple[Tensor | None, ...
     flat_x = x.flatten(0, 1)
     bias = optional_tensor(bias)
     # The native SiLU backward expects the convolution result before activation.
-    preact = _convolve(flat_x, weight_wd, bias, meta.bounds, 0) if meta.activation_mode else None
+    preact = _convolve(flat_x, weight_wd, bias, meta.layout, 0) if meta.activation_mode else None
     dx, dw, db, _ = npu_causal_conv1d_bwd(
         x=flat_x,
         y=preact,
         weight=weight_wd,
         dy=grad_output.contiguous().view_as(flat_x),
-        query_start_loc=meta.bounds,
+        query_start_loc=meta.layout.bounds,
         activation=meta.activation_mode,
         input_layout="TND",
     )

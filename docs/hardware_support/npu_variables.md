@@ -2,16 +2,6 @@
 
 This document describes the key environment variables that can be configured to optimize VeOmni performance on Ascend NPUs.
 
-## VEOMNI_NPU_JIT_COMPILE
-
-```bash
-export VEOMNI_NPU_JIT_COMPILE=false
-```
-
-When set, VeOmni calls `torch.npu.set_compile_mode` during device setup. Use `false` to disable operator JIT compilation and prefer the available precompiled operator binaries, or `true` to enable operator JIT compilation. This setting does not fix input shapes and is separate from `torch.compile`.
-
-Leave this variable unset to preserve the NPU runtime's default compile mode. It has no effect on GPU or CPU runs. Compare steady-state step time on the same workload before adopting either mode.
-
 ## NPU_CPU_AFFINITY_ENABLE
 
 ```bash

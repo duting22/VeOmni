@@ -1041,6 +1041,7 @@ def build_parallelize_model(
     expert_fsdp_shard_dim: Optional[int] = None,
     compile_config: Optional[CompileConfig] = None,
     should_skip_hf_weight_load: bool = False,
+    frozen_bf16_modules: tuple[nn.Module, ...] = (),
     **kwargs,
 ) -> "nn.Module":
     """Apply parallel strategies to the model.
@@ -1085,6 +1086,10 @@ def build_parallelize_model(
 
     if mixed_precision.enable:  # upcast to float32 before feed it to optimizer
         model = model.float()
+    # Set storage dtype before sharding so checkpoint loading writes directly
+    # into the BF16 destination and FSDP keeps the original parameter references.
+    for module in frozen_bf16_modules:
+        module.bfloat16()
 
     checkpoint_early_stop = kwargs.pop("early_stop", True)
     if enable_gradient_checkpointing and hasattr(model, "gradient_checkpointing_enable"):

@@ -17,14 +17,15 @@ PLE vocabulary partition during forward or backward.
 The default `model.ops_implementation.ple_lookup_implementation=distributed` uses
 the HBM layout described below. For Qwen4-Exp VLM full SFT with FSDP2, enable
 `train.freeze_ple_table=true` and select `node_shared_host` to store each frozen
-n-gram table as one FP32 allocation per node. Each layer with PLE has its own
+n-gram table as one allocation per node. Its dtype is FP32 by default and BF16
+when `train.frozen_ple_table_bf16=true`. Each layer with PLE has its own
 table. Projections, convolutions and expert parallelism follow the training config.
 
 The host table path is fixed at `/dev/shm`. All torchrun workers on a node
 must share this mount. Budget
-`split_ngram_parts × padded_rows_per_shard × head_dim_per_ngram × 4` bytes per
+`split_ngram_parts × padded_rows_per_shard × head_dim_per_ngram × element_size` bytes per
 PLE layer, rounded to a page. The full 128-part, width-160 example needs
-190.74 GiB per node for one layer. Size the mount for the sum of the tables
+190.74 GiB (FP32) or 95.37 GiB (BF16) per node for one layer. Size the mount for the sum of the tables
 and other shared-memory users. For example, use `docker run --shm-size=256g`
 for one full-size layer and check the available space inside the container
 with `df -h /dev/shm`. The node leader reserves the space and loads
@@ -32,13 +33,12 @@ the dense HF safetensors in chunks. Workers map the same file, register it with
 ACL in their own device contexts and keep the mapping until training ends.
 
 Each rank sorts its final, head-offset n-gram IDs on its NPU. The Triton kernel
-reads FP32 rows from that node's mapping and writes them in original token and
-head order using the requested activation dtype. A BF16 training forward thus
-retains the baseline FP32-to-BF16 conversion. PLE lookup adds no inter-rank
+reads rows in the mapping's storage dtype and writes them in original token and
+head order using the requested activation dtype. PLE lookup adds no inter-rank
 collective. Any input halo exchange configured for sequence parallelism still
 occurs before the lookup.
 
-DCP saves the native padded FP32 shards once across the job, along with the
+DCP saves the padded shards in their storage dtype once across the job, along with the
 ordinary model and optimizer state. A host-mode resume reads each shard once
 per node before enabling lookup. A frozen HBM run can also resume from this DCP,
 and a host run can resume from its frozen HBM counterpart. HF export uses the
@@ -359,7 +359,8 @@ The local output has shape `[received_requests, D / F]`. Allocation and shape
 logic must use the local weight width, not `nn.Embedding.embedding_dim`, which
 still describes the logical global width.
 
-PLE weights remain FP32 master parameters because FSDP2 ignores them. Under
+By default PLE weights retain their FP32 master dtype. Frozen device shards
+can use BF16 storage with `train.frozen_ple_table_bf16=true`. Under
 mixed precision, cast `local_output` to the current hidden-state dtype before
 the result all-to-all. This keeps communication and the downstream PLE
 projections in the compute dtype without duplicating or converting the large

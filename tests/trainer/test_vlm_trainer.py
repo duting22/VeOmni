@@ -63,7 +63,8 @@ def test_freeze_vit_freezes_gemma3_vision_tower(monkeypatch):
     assert all(param.requires_grad for param in model.model.language_model.parameters())
 
 
-def test_freeze_only_qwen4_exp_ngram_tables(monkeypatch):
+@pytest.mark.parametrize("bf16", [False, True])
+def test_freeze_only_qwen4_exp_ngram_tables(monkeypatch, bf16):
     ops = make_eager_ops_config()
     model = build_foundation_model(
         config_path="tests/toy_config/qwen4_exp_toy/config.json",
@@ -75,7 +76,9 @@ def test_freeze_only_qwen4_exp_ngram_tables(monkeypatch):
     runtime = unbuilt_runtime(
         SimpleNamespace(lora_config=None, ops_implementation=ops),
         cls=VLMModelRuntime,
-        train=SimpleNamespace(freeze_ple_table=True, freeze_vit=False, freeze_audio_tower=False),
+        train=SimpleNamespace(
+            freeze_ple_table=True, frozen_ple_table_bf16=bf16, freeze_vit=False, freeze_audio_tower=False
+        ),
     )
     runtime.model, runtime.model_config = model, model.config
     monkeypatch.setattr(vlm_trainer, "get_device_type", lambda: "npu")
@@ -86,6 +89,25 @@ def test_freeze_only_qwen4_exp_ngram_tables(monkeypatch):
     assert list(table.parameters())
     for name, param in first.ple.named_parameters():
         assert param.requires_grad == ("ngram_embedding" not in name), name
+    assert runtime._frozen_bf16_modules == ((table,) if bf16 else ())
+
+
+@pytest.mark.parametrize("feature", ["bf16", "host"])
+def test_ple_storage_requires_a_frozen_table(monkeypatch, feature):
+    ops = make_eager_ops_config()
+    if feature == "host":
+        ops.ple_lookup_implementation = "node_shared_host"
+    runtime = unbuilt_runtime(
+        SimpleNamespace(lora_config=None, ops_implementation=ops),
+        cls=VLMModelRuntime,
+        train=SimpleNamespace(
+            freeze_ple_table=False, frozen_ple_table_bf16=feature == "bf16", freeze_vit=False, freeze_audio_tower=False
+        ),
+    )
+    runtime.model, runtime.model_config = torch.nn.Module(), SimpleNamespace(model_type="qwen4_exp")
+    monkeypatch.setattr(vlm_trainer, "get_device_type", lambda: "npu")
+    with pytest.raises(ValueError, match="freeze_ple_table"):
+        runtime._freeze_model_module()
 
 
 def test_optimizer_uses_vit_lr_for_gemma3_vision_tower(monkeypatch):

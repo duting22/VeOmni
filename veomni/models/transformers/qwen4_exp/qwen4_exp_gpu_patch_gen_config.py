@@ -906,6 +906,8 @@ def qwen4_exp_qsa_indexer_forward_patched(
     # --- Patch.1 ---
 
 
+# Patch: Qwen4ExpTextAttention.__init__
+# 1. Bind full causal attention alongside QSA without changing checkpoint weights.
 @config.override_method(
     "Qwen4ExpTextAttention.__init__",
     description="Pass config to Qwen4ExpTextRMSNorm and bind instance-local rope and QSA attention VeomniOps",
@@ -930,6 +932,9 @@ def qwen4_exp_text_attention_init_patched(self, config, layer_idx: int):
     self.indexer = Qwen4ExpTextQSAIndexer(config, layer_idx)
     self.veomni_rope = VeomniOp("rope", "partial", self.config.ops_config.rotary_pos_emb_implementation)
     self.veomni_qsa_attn = VeomniOp("qsa_attention", "standard", self.config.ops_config.qsa_attention_implementation)
+    # --- Patch.1 ---
+    self.veomni_full_attn = VeomniOp("attention", "standard", self.config.ops_config.attn_implementation)
+    # --- Patch.1 ---
 
 
 @config.override_method(
@@ -1029,6 +1034,12 @@ def qwen4_exp_text_ple_layer_init_patched(self, config, layer_idx: int, ple_laye
     )
 
 
+# Patch: Qwen4ExpTextAttention.forward
+# 1. Validate the existing QSA sequence-parallel layout.
+# 2. Apply RoPE before the existing KV gather.
+# 3. Dispatch attention and preserve the output gate and projection.
+# 4. Share packed metadata with the sparse indexer.
+# 5. Opt into full causal FA2, bypassing index selection for CP/SP=1.
 @config.override_method(
     "Qwen4ExpTextAttention.forward",
     description="Call the local rope and QSA attention VeomniOps with local queries and gathered KV",
@@ -1044,6 +1055,18 @@ def qwen4_exp_text_attention_forward_patched(
     # --- Patch.1 ---
     parallel_state = get_parallel_state()
     sp_enabled, sp_group, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
+    # --- Patch.5 ---
+    full_attention = getattr(self.config, "qsa_full_attention", False)
+    if full_attention:
+        if sp_enabled or past_key_values is not None:
+            raise NotImplementedError("Qwen4-Exp full attention currently requires CP/SP=1 and no KV cache.")
+        if self.veomni_full_attn.impl not in ("flash_attention_2", "veomni_flash_attention_2"):
+            raise ValueError("Qwen4-Exp full attention requires attn_implementation=flash_attention_2.")
+        if attention_mask is not None:
+            # HF's padding-mask branch replaces explicit packed boundaries.
+            # The VeOmni decoder passes None and supplies cu_seqlens instead.
+            raise ValueError("Qwen4-Exp full attention uses cu_seqlens and requires attention_mask=None.")
+    # --- Patch.5 ---
     if sp_enabled and past_key_values is not None:
         raise NotImplementedError("Qwen4-Exp QSA does not support a KV cache under Ulysses/CP.")
     if sp_enabled:
@@ -1059,15 +1082,17 @@ def qwen4_exp_text_attention_forward_patched(
 
     # --- Patch.4: Forward the host-side packed lengths so the indexer never
     # syncs on cu_seq_lens_q inside the training hot path. ---
-    selection = self.indexer(
-        hidden_states,
-        position_embeddings,
-        attention_mask,
-        past_key_values,
-        cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
-        packed_seq_lens=kwargs.get("packed_seq_lens"),
-        qsa_metadata=kwargs.pop("qsa_metadata", None),
-    )
+    qsa_metadata = kwargs.pop("qsa_metadata", None)
+    if not full_attention:
+        selection = self.indexer(
+            hidden_states,
+            position_embeddings,
+            attention_mask,
+            past_key_values,
+            cu_seq_lens_q=kwargs.get("cu_seq_lens_q"),
+            packed_seq_lens=kwargs.get("packed_seq_lens"),
+            qsa_metadata=qsa_metadata,
+        )
     # --- Patch.4 ---
     input_shape = hidden_states.shape[:-1]
     hidden_shape = (*input_shape, -1, self.head_dim)
@@ -1106,15 +1131,30 @@ def qwen4_exp_text_attention_forward_patched(
     # --- Patch.3 ---
     # The compact selection already encodes causality and packed-sample
     # boundaries, so the QSA op takes it instead of a dense mask.
-    attn_output, attn_weights = self.veomni_qsa_attn(
-        query_states,
-        key_states,
-        value_states,
-        selection,
-        scaling=self.scaling,
-        dropout=0.0 if not self.training else self.attention_dropout,
-        attention_mask=attention_mask,
-    )
+    # --- Patch.5 ---
+    if full_attention:
+        kwargs.pop("packed_seq_lens", None)
+        attn_output, attn_weights = self.veomni_full_attn(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            scaling=self.scaling,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            **kwargs,
+        )
+    else:
+        attn_output, attn_weights = self.veomni_qsa_attn(
+            query_states,
+            key_states,
+            value_states,
+            selection,
+            scaling=self.scaling,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            attention_mask=attention_mask,
+        )
+    # --- Patch.5 ---
     # --- Patch.3 ---
     attn_output = attn_output.reshape(*input_shape, -1).contiguous()
     attn_output = self.o_proj(attn_output * torch.sigmoid(gate))
@@ -1935,7 +1975,11 @@ def qwen4_exp_text_model_forward_patched(
     # Keep it local to this forward so checkpoint recomputation can reuse it,
     # without retaining device tensors in the cross-batch host cache.
     qsa_metadata = None
-    if not cache_active and "full_attention" in getattr(self.config, "layer_types", ()):
+    if (
+        not cache_active
+        and not getattr(self.config, "qsa_full_attention", False)
+        and "full_attention" in getattr(self.config, "layer_types", ())
+    ):
         qsa_metadata = prepare_qsa_metadata(
             inputs_embeds.shape[0],
             inputs_embeds.shape[1],

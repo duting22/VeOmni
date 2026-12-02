@@ -118,6 +118,12 @@ class VLMMModelArguments(ModelArguments):
             "help": "Skip the Qwen4-Exp video dummy during FSDP training on video-free microbatches across all ranks."
         },
     )
+    qsa_full_attention: bool = field(
+        default=False,
+        metadata={
+            "help": "Replace Qwen4-Exp QSA with full causal FA2 attention, skipping the indexer. Requires CP/SP=1."
+        },
+    )
 
 
 @dataclass
@@ -132,6 +138,8 @@ class VLMModelRuntime(VeOmniModelRuntime):
 
     def _build_model(self):
         args: VLMMModelArguments = self.args
+        if args.qsa_full_attention and (args.accelerator.cp_size > 1 or args.accelerator.ulysses_size > 1):
+            raise ValueError("model.qsa_full_attention currently requires cp_size=ulysses_size=1.")
         logger.info_rank0("Build model")
         self.model = build_foundation_model(
             config_path=args.config_path,
@@ -144,6 +152,17 @@ class VLMModelRuntime(VeOmniModelRuntime):
             config_kwargs=args.model_config,
         )
         self.model_config = self.model.config
+        if args.qsa_full_attention and self.model_config.model_type != "qwen4_exp":
+            raise ValueError("model.qsa_full_attention requires the VeOmni Qwen4-Exp VLM.")
+        if self.model_config.model_type == "qwen4_exp":
+            # Share the effective selection with attention, metadata preparation
+            # and the FLOPs estimator, including when resuming an exported config.
+            self.model_config.text_config.qsa_full_attention = args.qsa_full_attention
+            self.model.model.language_model.config.qsa_full_attention = args.qsa_full_attention
+        if args.qsa_full_attention:
+            if args.ops_implementation.attn_implementation not in ("flash_attention_2", "veomni_flash_attention_2"):
+                raise ValueError("model.qsa_full_attention requires attn_implementation=flash_attention_2.")
+            logger.info_rank0("Using full causal FA2 attention instead of QSA; skipping the indexer.")
         if args.skip_video_dummy:
             backbone = getattr(self.model, "model", None)
             if self.model_config.model_type != "qwen4_exp" or not hasattr(backbone, "skip_video_dummy"):

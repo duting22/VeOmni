@@ -78,6 +78,10 @@ class VLMTrainingArguments(TrainingArguments):
         default=False,
         metadata={"help": "Freeze Qwen4-Exp PLE n-gram tables during full tuning; ignored with LoRA."},
     )
+    frozen_ple_table_bf16: bool = field(
+        default=False,
+        metadata={"help": "Store frozen Qwen4-Exp n-gram tables in BF16 for distributed or node_shared_host lookup."},
+    )
 
 
 @dataclass
@@ -189,6 +193,9 @@ class VLMModelRuntime(VeOmniModelRuntime):
         model_config = self.model_config
         lora_enabled = bool(self.args.lora_config)
         host_ple = getattr(self.args.ops_implementation, "ple_lookup_implementation", None) == "node_shared_host"
+        bf16_tables = getattr(train_args, "frozen_ple_table_bf16", False)
+        if bf16_tables and (not train_args.freeze_ple_table or lora_enabled or get_device_type() != "npu"):
+            raise ValueError("train.frozen_ple_table_bf16 requires full tuning with train.freeze_ple_table on NPU.")
         is_omni = model_config.model_type in ("qwen2_5_omni", "qwen3_omni_moe")
         if is_omni:
             self.model.disable_talker()
@@ -214,6 +221,9 @@ class VLMModelRuntime(VeOmniModelRuntime):
                 shards = [weight for table in tables for weight in table.parameters()]
                 for weight in shards:
                     weight.requires_grad_(False)
+                if bf16_tables:
+                    self._frozen_bf16_modules = tuple(tables)
+                    logger.info_rank0("Using BF16 storage for frozen PLE device shards.")
                 logger.info_rank0(
                     f"Froze PLE n-gram tables in {len(tables)} layers: {len(shards)} weight shards, "
                     f"{sum(weight.numel() for weight in shards):,} parameters."
@@ -250,10 +260,11 @@ class VLMModelRuntime(VeOmniModelRuntime):
                 raise ValueError("node_shared_host requires dense HF weights or a complete DCP resume")
             from ..models.transformers.qwen4_exp.host_ple import initialize_host_ple
 
-            initialize_host_ple(self.model, None if self.skip_hf_weight_load else self.weights_path)
+            storage_dtype = torch.bfloat16 if bf16_tables else torch.float32
+            initialize_host_ple(self.model, None if self.skip_hf_weight_load else self.weights_path, storage_dtype)
             tables = self.model._node_shared_ple.tables
             logger.info_rank0(
-                f"Mapped {len(tables)} frozen PLE tables per node, {sum(t.nbytes for t in tables):,} FP32 bytes."
+                f"Mapped {len(tables)} frozen PLE tables per node, {sum(t.nbytes for t in tables):,} bytes ({storage_dtype})."
             )
 
         pretty_print_trainable_parameters(self.model)

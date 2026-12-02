@@ -1481,7 +1481,7 @@ class OpsImplementationConfig:
 
     ple_lookup_implementation: Literal["distributed", "node_shared_host"] = field(
         default="distributed",
-        metadata={"help": "Frozen Qwen4-Exp PLE lookup: HBM shards or one FP32 host table per Ascend 950 node."},
+        metadata={"help": "Frozen Qwen4-Exp PLE lookup: HBM shards or one shared host table per Ascend 950 node."},
     )
 
     attn_implementation: Optional[

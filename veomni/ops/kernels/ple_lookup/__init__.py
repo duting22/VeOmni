@@ -1,4 +1,4 @@
-"""Node-local lookup in an immutable, mapped FP32 table."""
+"""Node-local lookup in an immutable, mapped FP32 or BF16 table."""
 
 from ...registry import register_op
 from .._ascend950 import Ascend950KernelRequirement
@@ -17,5 +17,5 @@ register_op(
     wrapper=_lookup,
     requirement=Ascend950KernelRequirement(),
     requires=("triton", "torch_npu"),
-    description="Sorted direct reads of a node-local FP32 host table",
+    description="Sorted direct reads of a node-local FP32 or BF16 host table",
 )

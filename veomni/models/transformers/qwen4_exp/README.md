@@ -58,12 +58,22 @@ The implementation details and constraints of this Qwen4-Exp-only local
 parallel path are documented in
 [Qwen4-Exp PLE Two-Dimensional Parallelism](../../../../docs/design/qwen4_exp_ple_2d_parallelism.md).
 
+### BF16 storage for frozen PLE tables
+
+For Qwen4-Exp full SFT on NPU, set `--train.freeze_ple_table=true` and
+`--train.frozen_ple_table_bf16=true` to store the frozen n-gram weights in
+BF16. The default for the BF16 option is false. With `distributed` lookup
+this halves the FP32 table storage on each NPU. With `node_shared_host` it
+halves the shared table storage per node. Both paths round checkpoint values
+to the storage dtype on load. PLE projections, normalization and convolution
+keep their configured precision.
+
 ### Shared memory for frozen PLE on Ascend 950
 
 With `train.freeze_ple_table=true` and
 `model.ops_implementation.ple_lookup_implementation=node_shared_host`, VeOmni
-always creates the FP32 tables in `/dev/shm`. All ranks on a node must share
-that mount. One full-size PLE layer uses **190.74 GiB per node**, shared by
+creates the tables in `/dev/shm`. All ranks on a node must share
+that mount. One full-size PLE layer uses **190.74 GiB in FP32 or 95.37 GiB in BF16 per node**, shared by
 all eight ranks. Size the mount for all PLE layers plus other shared-memory
 users. For example, for one full-size layer, pass `--shm-size=256g` to
 `docker run`. Allow sufficient host memory in the container memory limit and

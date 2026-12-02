@@ -17,7 +17,10 @@ from veomni.ops.kernels._ascend950 import ascend950_device, require_ascend950
 
 
 class HostTable:
-    def __init__(self, module, prefix, device):
+    def __init__(self, module, prefix, device, dtype=torch.float32):
+        if dtype not in (torch.float32, torch.bfloat16):
+            raise ValueError(f"Unsupported host PLE table dtype: {dtype}")
+        self.dtype = dtype
         self.logical_rows = module.rows_per_checkpoint_shard
         self.stride = module.padded_rows_per_shard
         self.parts = module.split_ngram_parts
@@ -30,15 +33,15 @@ class HostTable:
 
     @property
     def nbytes(self):
-        return self.parts * self.stride * self.width * 4
+        return self.parts * self.stride * self.width * self.dtype.itemsize
 
     def map_views(self, mapping):
         count = self.stride * self.width
         for i in range(self.parts):
             name = f"{self.prefix}.shard_{i}.weight"
-            self.views[name] = torch.frombuffer(mapping, dtype=torch.float32, count=count, offset=i * count * 4).view(
-                self.stride, self.width
-            )
+            self.views[name] = torch.frombuffer(
+                mapping, dtype=self.dtype, count=count, offset=i * count * self.dtype.itemsize
+            ).view(self.stride, self.width)
 
     def load_hf(self, root):
         index = root / "model.safetensors.index.json"
@@ -98,7 +101,7 @@ class HostTable:
 
 
 class NodeSharedPLE:
-    def __init__(self, model, checkpoint, group):
+    def __init__(self, model, checkpoint, group, dtype=torch.float32):
         require_ascend950()
         self.group = group
         self.tables = []
@@ -108,7 +111,7 @@ class NodeSharedPLE:
             for name, module in model.named_modules():
                 if getattr(module, "host_lookup", None) is None:
                     continue
-                table = HostTable(module, f"{name}.ngram_embedding", device)
+                table = HostTable(module, f"{name}.ngram_embedding", device, dtype)
                 length = (table.nbytes + mmap.PAGESIZE - 1) // mmap.PAGESIZE * mmap.PAGESIZE
                 with ExitStack() as files:
                     info = [None, None]
@@ -171,15 +174,15 @@ class NodeSharedPLE:
         dist.barrier(group=self.group)
 
 
-def initialize_host_ple(model, checkpoint):
+def initialize_host_ple(model, checkpoint, dtype=torch.float32):
     size = int(os.environ["LOCAL_WORLD_SIZE"])
     group, _ = dist.new_subgroups(group_size=size, backend="gloo", timeout=timedelta(minutes=30))
     if dist.get_world_size() == size:
-        model._node_shared_ple = NodeSharedPLE(model, checkpoint, group)
+        model._node_shared_ple = NodeSharedPLE(model, checkpoint, group, dtype)
         return
     host, error = None, None
     try:
-        host = NodeSharedPLE(model, checkpoint, group)
+        host = NodeSharedPLE(model, checkpoint, group, dtype)
     except Exception as exc:
         error = repr(exc)
     errors = [None] * dist.get_world_size()

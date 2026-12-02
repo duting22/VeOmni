@@ -114,6 +114,7 @@ class VeOmniModelRuntime:
     args: "ModelArguments"
     model_name: str
     model: Optional[torch.nn.Module] = None
+    _frozen_bf16_modules: tuple[torch.nn.Module, ...] = ()
     model_config: PretrainedConfig = PretrainedConfig()
     train_args: "TrainingArguments"
     optimizer: Optional["Optimizer"] = None
@@ -464,6 +465,7 @@ class VeOmniModelRuntime:
             init_device=args.accelerator.init_device,
             weights_path=self.weights_path,
             should_skip_hf_weight_load=skip_hf_weight_load,
+            frozen_bf16_modules=self._frozen_bf16_modules,
             enable_reshard_after_forward=args.accelerator.fsdp_config.reshard_after_forward,
             mixed_precision=args.accelerator.fsdp_config.mixed_precision,
             enable_gradient_checkpointing=gc_cfg.enable,

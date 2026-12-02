@@ -18,6 +18,7 @@ def _read_row(
     LOGICAL: tl.constexpr,
     STRIDE: tl.constexpr,
     ROWS: tl.constexpr,
+    WEIGHT_DTYPE: tl.constexpr,
 ):
     i = tl.program_id(0).to(tl.int64)
     key = tl.load(ids + i).to(tl.int64)
@@ -26,7 +27,7 @@ def _read_row(
     row = tl.where(valid, key, 0)
     if STRIDE != LOGICAL:
         row += (row // LOGICAL) * (STRIDE - LOGICAL)
-    weight = address.to(tl.pointer_type(tl.float32))
+    weight = address.to(tl.pointer_type(WEIGHT_DTYPE))
     for block in range(tl.cdiv(WIDTH, COLS)):
         c = block * COLS + tl.arange(0, COLS)
         values = tl.load(weight + row * WIDTH + c, mask=c < WIDTH, other=0.0)
@@ -53,5 +54,6 @@ def sorted_gather(table, ids, output_dtype):
                 LOGICAL=table.logical_rows,
                 STRIDE=table.stride,
                 ROWS=table.parts * table.logical_rows,
+                WEIGHT_DTYPE=tl.bfloat16 if getattr(table, "dtype", torch.float32) == torch.bfloat16 else tl.float32,
             )
         return out

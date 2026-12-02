@@ -147,6 +147,26 @@ QSA layers and checkpoint recomputation. Only rank-local query segment maps are
 materialized. Device tensors are not cached across forwards; direct indexer
 calls prepare their own metadata through the same validated path.
 
+## Optional full causal attention in QSA layers
+
+Set `--model.qsa_full_attention true` in the VLM trainer to replace QSA with
+full causal attention. This Qwen4-Exp-only option defaults to false and requires
+the existing `model.ops_implementation.attn_implementation=flash_attention_2`
+selection, `cp_size=ulysses_size=1`, and no KV cache. EP and FSDP remain supported.
+
+The QSA layers skip their indexer, compact selections and QSA metadata preparation.
+Their Q/K/V projections, normalization, RoPE, output gate and output projection
+are preserved. Packed samples remain isolated by the existing `cu_seqlens`, so
+full attention means the causal prefix within each sample, not across the pack.
+GDN layers and the vision tower retain their existing paths. Indexer parameters
+remain in the state dict for checkpoint compatibility, but are not executed.
+
+This changes model behavior; loss need not match sparse QSA. Accuracy validation
+uses full causal attention as the reference. The MFU estimator follows the
+effective selection, dropping indexer FLOPs and counting full causal pairs
+within each packed sample. Compare wall time and tokens/s as well as MFU since
+the modeled work changes. Leaving the option false preserves the QSA path.
+
 ## Optional Ascend 950 grouped RMSNorm and QHC
 
 The following fields select the two paths independently:

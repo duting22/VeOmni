@@ -74,6 +74,11 @@ and sentinel entries contribute no attention mass, while `cann` passes mask
 modes to the kernel. With `return_lse=True`, `eager`, `tilelang`, and `triton` return a
 detached base-2 log-sum-exp tensor. The `triton` row is ROCm-only.
 
+Qwen4-Exp can select complete compressed blocks with the Ascend 950
+`qsa_indexer/standard/ascendc` row. It consumes rotated queries and pooled,
+rotated keys and returns batch-row-relative block starts. The model adds
+the incomplete causal tail before calling attention.
+
 Qwen4-Exp `qsa_attention` takes the indexer's compact `[B, S, K]` selection of
 global K/V token indices, where `-1` marks an unused slot. The selection
 already encodes causality and packed-sample boundaries, so the model computes
@@ -191,7 +196,8 @@ so availability metadata cannot drift into the description.
 Implementation names identify the implementation source, not the device it
 runs on, so no row is named for the `npu` device alone. An Ascend row is named
 after what it calls: `torch_npu`, `triton` for vendored Triton-Ascend, `cann`
-for `cann_ops_transformer`, or `fla_npu`. PyTorch math that only runs on NPU is
+for the DeepSeek `cann_ops_transformer` backends, `ascendc` for the Qwen4-Exp
+QSA indexer and QHC Ascend C kernels, or `fla_npu`. PyTorch math that only runs on NPU is
 `eager`. MoE keeps the `fused_npu` name to match the other `fused_*`
 group-gemm backends. A library that runs on several devices, such as `fla`,
 registers one row per device under its library name.

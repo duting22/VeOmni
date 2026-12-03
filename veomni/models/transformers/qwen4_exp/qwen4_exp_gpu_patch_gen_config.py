@@ -727,6 +727,8 @@ def qwen4_exp_text_qsa_indexer_init_patched(self, config, layer_idx: int):
     self.token_budget = config.indexer_budget
     self.compress_ratio = config.indexer_compress_ratio
     self.block_topk = self.token_budget // self.compress_ratio
+    indexer_impl = config.ops_config.qsa_indexer_implementation
+    self.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", indexer_impl) if indexer_impl != "eager" else None
     self.index_qk_proj = nn.Linear(
         config.hidden_size,
         (self.index_n_heads + self.index_kv_heads) * self.index_head_dim,
@@ -760,6 +762,9 @@ def qwen4_exp_qsa_indexer_forward_patched(
         raise NotImplementedError("Qwen4-Exp compact QSA does not support a KV/indexer cache.")
 
     _, group, rank, world_size = _qwen4_exp_sequence_parallel_state(parallel_state)
+    lightning = getattr(self, "veomni_qsa_indexer", None)
+    if lightning is not None and world_size != 1:
+        raise ValueError("Qwen4-Exp CANN QSA indexer requires sequence parallel size 1.")
     batch_size, local_seq_len, _ = hidden_states.shape
     global_seq_len = local_seq_len * world_size
     if global_seq_len + self.compress_ratio > torch.iinfo(torch.int32).max:
@@ -846,7 +851,20 @@ def qwen4_exp_qsa_indexer_forward_patched(
     output_width = self.token_budget + self.compress_ratio - 1
     query_positions = local_start + torch.arange(local_seq_len, device=hidden_states.device)
 
-    if block_starts.numel():
+    if lightning is not None and self.block_topk and block_starts.numel():
+        starts = lightning(
+            q,
+            pooled_keys[0],
+            block_starts,
+            block_segment_ids,
+            local_segment_ids,
+            local_segment_starts,
+            layout=qsa_metadata.ascendc_indexer_layout,
+            topk=self.block_topk,
+        )
+        offsets = torch.arange(self.compress_ratio, device=q.device, dtype=torch.int32)
+        selected_local = (starts[..., None] + offsets).masked_fill(starts[..., None] < 0, -1).flatten(-2)
+    elif block_starts.numel():
         top_count = min(self.block_topk, block_starts.numel())
         block_offsets = torch.arange(self.compress_ratio, dtype=torch.int32, device=hidden_states.device)
         elements_per_query = max(1, batch_size * block_starts.numel() * self.index_n_heads)

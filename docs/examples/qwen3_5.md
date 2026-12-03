@@ -269,8 +269,18 @@ retain/recompute policy or the legacy `fla_npu_reuse` implementation from
 #1346. Any future policy option needs matching library support and independent
 correctness and memory/performance validation.
 
-The `fla_npu` backend requires manual installation and validation; it is not
-covered by the repository's GDN tests or NPU CI.
+The adapter also accepts grouped Q/K heads with an integer V-to-Q/K head
+ratio from 1 to 4. Gates `g` and `beta` retain the V head count, and backward
+returns Q/K gradients with their original head counts. Qwen4-Exp uses this
+contract to avoid Q/K expansion and redundant normalization during chunk
+attention. Qwen3.5 and Qwen3.5-MoE retain their expanded layout for this backend;
+recurrent cache decoding also retains expanded heads.
+
+Qualify grouped heads on the target Ascend hardware with operator/module
+forward-backward comparisons and reduced-depth training loss and gradient-norm
+comparisons. Keep weights, inputs, random seeds and runtime settings fixed
+between grouped and expanded runs. These checks require a manually installed
+`fla_npu` package.
 
 If the `fla_npu` package is missing when `chunk_gated_delta_rule_implementation: fla_npu` is
 selected, the backend raises an actionable error when the model constructs its `VeomniOp` handle

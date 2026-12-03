@@ -563,6 +563,13 @@ second Ascend backend, `fla_npu`, a fused AscendC path called through
 live in `veomni/ops/kernels/gated_delta_rule/__init__.py`; field defaults and
 allowed values are documented by `OpsImplementationConfig`.
 
+Qwen4-Exp keeps Q/K heads grouped for `flash_qla` and `fla_npu` chunk GDN.
+The AscendC adapter accepts integer V-to-Q/K head ratios from 1 to 4 and
+keeps gates in V-head space. Other model/backend combinations and recurrent
+decoding retain their existing expansion policy. The
+[Ascend GDN guide](../examples/qwen3_5.md#fla_npu--ascendc-fused-backend-chunk_gated_delta_rule-only)
+describes the library prerequisites and hardware validation.
+
 ---
 
 ## 5. Load-Balancing Loss

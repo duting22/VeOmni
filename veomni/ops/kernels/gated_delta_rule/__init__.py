@@ -53,6 +53,10 @@ from .rms_norm_gated.standard import torch_npu as rms_torch_npu
 _GPU = GpuKernelRequirement()
 _FLASH_QLA_GPU = GpuKernelRequirement(platforms=(NvidiaGpuPlatform(min_cc=90, max_cc=100),))
 
+# Models may pass compact q/k heads to these chunk backends. Other backends
+# require q/k to be expanded to the value-head count before the call.
+GROUPED_VALUE_HEAD_IMPLS = frozenset({"flash_qla", "fla_npu"})
+
 
 register_op(
     "rms_norm_gated",

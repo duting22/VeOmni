@@ -223,7 +223,6 @@ def test_make_eager_ops_config_covers_every_kernel_field():
         "ple_lookup_implementation": "distributed",
         "rms_norm_grouped_implementation": None,
         "gdn_grouped_qk": False,
-        "qhc_mixer_implementation": None,
         "gdn_reuse_packed_metadata": False,
     }
     for field in fields(OpsImplementationConfig):

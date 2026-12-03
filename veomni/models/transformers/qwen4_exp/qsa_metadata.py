@@ -38,6 +38,14 @@ class PreparedQSAMetadata:
     block_starts: torch.Tensor
     local_segment_ids: torch.Tensor
     local_segment_starts: torch.Tensor
+    document_lengths: tuple[int, ...]
+
+    @functools.cached_property
+    def ascendc_indexer_layout(self):
+        """Reuse the native packed layout across decoder layers and checkpoint replay."""
+        from ....ops.kernels.qsa_indexer.ascendc import PackedBlockLayout
+
+        return PackedBlockLayout(self.document_lengths, self.layout[2], self.block_starts.device)
 
 
 @functools.lru_cache(maxsize=2)
@@ -123,4 +131,5 @@ def prepare_qsa_metadata(
         block_starts,
         local_segment_ids,
         local_segment_starts,
+        tuple(end - start for _, start, end in segments),
     )

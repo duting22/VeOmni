@@ -1640,6 +1640,10 @@ class OpsImplementationConfig:
             "A non-eager value on hardware without a matching backend raises when the model resolves its kernel."
         },
     )
+    qsa_indexer_implementation: Literal["eager", "ascendc"] = field(
+        default="eager",
+        metadata={"help": "Qwen4-Exp compressed block selection: 'eager' or Ascend 950 'ascendc' (SP size 1)."},
+    )
     qsa_attention_implementation: Literal["eager", "tilelang", "torch_npu"] = field(
         default="eager",
         metadata={
@@ -1818,6 +1822,7 @@ class OpsImplementationConfig:
         """
         for field_name, allowed in (
             ("ple_lookup_implementation", ("distributed", "node_shared_host")),
+            ("qsa_indexer_implementation", ("eager", "ascendc")),
             ("rms_norm_grouped_implementation", (None, "eager", "triton")),
             ("qhc_implementation", ("eager", "triton", "ascendc")),
             ("qhc_mixer_implementation", (None, "eager", "triton", "ascendc")),

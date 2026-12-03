@@ -134,6 +134,17 @@ Known limitations:
 
 ## Compact QSA indexing on Ascend
 
+Set `--model.ops_implementation.qsa_indexer_implementation=ascendc` to use
+the CANN LightningIndexerV2 Ascend C kernel for compressed block selection with sequence parallel
+size 1. The default is `eager`. Use a CANN build that provides
+`cann_ops_transformer.ops.lightning_indexer` and its metadata operator for
+Ascend 950 (verified with CANN 9.2.2 on 950DT). The kernel requires
+BF16 or FP16 Q/K, a 128-dimensional indexer head,
+one KV head, compression ratio 1, 4 or 128, and a block budget below 2,048.
+It resolves near-ties using the eager path's FP32 scores and pack-wide
+candidate order. Documents shorter than a compression block use only their
+causal tail. With `qsa_full_attention=true` the model skips selection.
+
 The indexer uses INT8 for NPU visibility gathers (the resulting mask is still
 boolean) and bounded INT32 position arithmetic. Top-k scores and floating
 attention arithmetic are unchanged. Positions including compression padding

@@ -59,6 +59,12 @@ when the selected implementation runs.
 | `mhc` | `pre`, `post`, `head` | `eager`, `tilelang`, `cann` (`head` / `cann` is the eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
 
+Qwen4-Exp preserves grouped Q/K heads for the `flash_qla` and `fla_npu`
+chunk GDN backends. AscendC accepts integer V-to-Q/K head ratios from 1 to 4
+with `g` and `beta` in V-head space, avoiding Q/K expansion and redundant
+normalization. This requires both AscendC GDN entries in fla_npu v26.9.1 or
+newer. Recurrent decoding continues to use expanded heads.
+
 The MLU `liger_kernel` rows reuse the CUDA adapters and use
 `MluKernelRequirement` with `requires=("liger_kernel",)`: the Cambricon
 liger build keeps the upstream `liger_kernel.ops.*` API, and the registry

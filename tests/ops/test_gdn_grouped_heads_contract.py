@@ -111,11 +111,14 @@ def _make_config(model_name: str):
     raise ValueError(f"Unsupported model_name={model_name!r}")
 
 
-def _build_layer(model_name: str, impl: str, calls: list[dict[str, object]]):
+def _build_layer(model_name: str, impl: str, calls: list[dict[str, object]], *, grouped_qk: bool = True):
     from tests.models.compare import eager_ops_config
 
     config = _make_config(model_name)
-    as_veomni_config(config, validate=False)._set_ops_implementation(eager_ops_config())
+    ops = eager_ops_config()
+    if model_name == "qwen4_exp":
+        ops.gdn_grouped_qk = grouped_qk
+    as_veomni_config(config, validate=False)._set_ops_implementation(ops)
     if model_name == "qwen3_5":
         layer = Qwen3_5GatedDeltaNet(config, layer_idx=0)
     elif model_name == "qwen3_5_moe":
@@ -246,6 +249,19 @@ def test_gdn_grouped_heads_dispatch_contract(
         assert call["v_shape"] == (1, expected_seq_len, local_v_heads, 8)
         assert call["g_shape"] == (1, expected_seq_len, local_v_heads)
         assert call["beta_shape"] == (1, expected_seq_len, local_v_heads)
+
+
+@pytest.mark.parametrize("grouped_qk,expected_heads", [(False, 16), (True, 4)])
+def test_qwen4_exp_fla_npu_grouped_heads_are_opt_in(grouped_qk, expected_heads):
+    calls = []
+    layer = _build_layer("qwen4_exp", "fla_npu", calls, grouped_qk=grouped_qk)
+    x = torch.randn(1, 6, 64, requires_grad=True)
+    layer(x, cu_seq_lens_q=torch.tensor([0, 2, 6], dtype=torch.int32)).sum().backward()
+    assert len(calls) == 1
+    call = calls[0]
+    assert call["q_shape"] == call["k_shape"] == (1, 6, expected_heads, 8)
+    assert call["v_shape"] == (1, 6, 16, 8)
+    assert call["use_qk_l2norm_in_kernel"]
 
 
 def test_gdn_precomputed_states_always_expand_qk_heads(

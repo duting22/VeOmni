@@ -34,6 +34,7 @@ If a field is not in this table, it is not an op-selection knob.
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `fla_npu` (NPU) | `"fla"` (GPU) | Qwen3.5 and Qwen4-Exp GatedDeltaNet via an instance-local `VeomniOp` |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla` (SM90), `triton`, `fla_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
+| Grouped GDN Q/K heads | `gdn_grouped_qk` | `false`, `true` | `false` | Qwen4-Exp with `fla_npu` or `flash_qla` chunk GDN |
 | Packed GDN metadata reuse | `gdn_reuse_packed_metadata` | `false`, `true` | `false` | Qwen4-Exp packed NPU training without sequence parallelism |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` (GPU) | `"triton"` (GPU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack` (SM90+), `deepgemm_fp8` (SM90/SM100), `fused_npu`, `megamoe_npu`, `fused_mlu` | `"fused_triton"` (GPU), `"fused_npu"` (NPU), `fused_mlu` (MLU) | Model `__init__` via an instance-local `VeomniOp` |
@@ -562,6 +563,15 @@ Both require a separate installation of `fla_npu` with the `ops.ascendc`
 module. The gated delta rule also uses `triton-ascend` for Q/K normalization.
 See `veomni/ops/kernels/gated_delta_rule/__init__.py` for registrations and
 `OpsImplementationConfig` for field defaults and allowed values.
+
+By default, Qwen4-Exp repeats Q/K heads to match the V head count.
+Set `--model.ops_implementation.gdn_grouped_qk=true` to keep Q/K heads grouped
+for `flash_qla` and `fla_npu` chunk GDN.
+The AscendC adapter accepts integer V-to-Q/K head ratios from 1 to 4 and
+keeps gates in V-head space. Other model/backend combinations and recurrent
+decoding retain their existing expansion policy. The
+[Ascend GDN guide](../examples/qwen3_5.md#fla_npu--ascendc-fused-backend-chunk_gated_delta_rule-only)
+describes the library prerequisites and hardware validation.
 
 By default, each GDN layer prepares its own packed layouts. During packed NPU
 training without sequence parallelism, set

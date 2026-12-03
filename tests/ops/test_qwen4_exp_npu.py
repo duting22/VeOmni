@@ -104,3 +104,24 @@ def test_gdn_packed_causal_convolution(activation):
         lambda x, w, b: op(x, w, b, bounds, activation=activation),
         (_bf16(1, 129, 512), _bf16(512, 4), _bf16(512)),
     )
+
+
+def test_gdn_grouped_heads_match_explicit_repetition():
+    pytest.importorskip("fla_npu.ops.ascendc")
+    op = resolve_op("chunk_gated_delta_rule", "standard", "fla_npu").wrapper
+    bounds = torch.tensor([0, 65, 192], device="npu", dtype=torch.int32)
+
+    def grouped(q, k, v, g, beta):
+        return op(q, k, v, g, beta, cu_seqlens=bounds, use_qk_l2norm_in_kernel=True)[0]
+
+    def expanded(q, k, *args):
+        return grouped(q.repeat_interleave(3, 2), k.repeat_interleave(3, 2), *args)
+
+    args = (
+        _bf16(1, 192, 16, 128),
+        _bf16(1, 192, 16, 128),
+        _bf16(1, 192, 48, 128),
+        -torch.rand(1, 192, 48, device="npu"),
+        _bf16(1, 192, 48).sigmoid(),
+    )
+    _compare(expanded, grouped, args)

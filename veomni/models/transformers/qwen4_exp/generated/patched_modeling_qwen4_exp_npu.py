@@ -153,6 +153,7 @@ from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
 from veomni.models.transformers.qwen4_exp.qsa_metadata import PreparedQSAMetadata, prepare_qsa_metadata
 from veomni.models.utils.moe_utils import merged_experts_act_fn_forward
 from veomni.ops import VeomniOp
+from veomni.ops.kernels.gated_delta_rule import GROUPED_VALUE_HEAD_IMPLS
 from veomni.ops.kernels.gated_delta_rule.packed_metadata import PackedGDNMetadata
 from veomni.ops.kernels.swiglu_mlp import has_plain_linear_projections
 from veomni.utils import logging
@@ -766,6 +767,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             "standard",
             config.ops_config.chunk_gated_delta_rule_implementation,
         )
+        self.gdn_grouped_qk = config.ops_config.gdn_grouped_qk
         # --- Patch.1 ---
 
     @force_accelerate_hooks("conv1d")
@@ -977,9 +979,8 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         else:
             g = -self.A_log.float().exp() * F.softplus(a.float() + self.dt_bias)
 
-        if self.num_v_heads // self.num_k_heads > 1 and not (
-            self.veomni_chunk_gated_delta_rule.impl == "flash_qla" and not use_precomputed_states
-        ):
+        grouped_qk = self.gdn_grouped_qk and self.veomni_chunk_gated_delta_rule.impl in GROUPED_VALUE_HEAD_IMPLS
+        if self.num_v_heads // self.num_k_heads > 1 and (not grouped_qk or use_precomputed_states):
             query = query.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
             key = key.repeat_interleave(self.num_v_heads // self.num_k_heads, dim=2)
 

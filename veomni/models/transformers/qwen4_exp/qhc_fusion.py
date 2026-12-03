@@ -28,7 +28,7 @@ def validate_qhc_modules(qhc: nn.Module, implementation: str) -> None:
         if type(projection) is not nn.Linear or projection.bias is not None:
             raise ValueError(
                 f"QHC {implementation!r} requires plain bias-free nn.Linear projections; "
-                "Select 'eager' for this QHC variant when using adapters or wrapped projections."
+                "Set qhc_implementation='eager' when using adapters or wrapped projections."
             )
     for child in children:
         if isinstance(child, FSDPModule) or any(
@@ -36,7 +36,7 @@ def validate_qhc_modules(qhc: nn.Module, implementation: str) -> None:
         ):
             raise ValueError(
                 f"QHC {implementation!r} cannot bypass child-module hooks or separately sharded children. "
-                "Wrap the decoder layer with FSDP and select 'eager' for this QHC variant when using child-module hooks."
+                "Wrap the decoder layer with FSDP and set qhc_implementation='eager' when using child-module hooks."
             )
         if isinstance(child.weight, DTensor):
             raise ValueError(f"QHC {implementation!r} requires materialized local child weights.")

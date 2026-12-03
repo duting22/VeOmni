@@ -96,13 +96,11 @@ TopK probability normalization. Both `fused_npu` and `megamoe_npu` accept the
 same assignments. Enable the option on both sides of a backend accuracy comparison.
 The optional router auxiliary loss still measures the original gate logits.
 
-### Skip the video dummy for video-free SFT
+### FSDP vision forwards
 
-Enable `--model.skip_video_dummy true` when all microbatches across the FSDP
-group are video-free. Ranks may receive images or text alone in the same
-microbatch. Each rank still calls the vision tower once, with real images on
-image-text ranks and the image dummy on text-only ranks. This Qwen4-Exp option
-defaults to false. Keep the default for datasets that can produce video inputs.
+During FSDP training, each rank runs the vision tower for images and videos.
+A rank whose microbatch lacks either modality runs a dummy forward for that
+modality to keep vision collectives aligned across ranks.
 
 Known limitations:
 
@@ -212,9 +210,7 @@ software stack before enabling these selections in training.
 
 Set `qhc_implementation: ascendc` to use the Ascend 950 CANN QHC backend.
 It requires the `cann_ops_transformer_qhc_trial` wheel and its custom OPP.
-The final mixer inherits `qhc_implementation` unless
-`qhc_mixer_implementation` is set. For Ascend C gated QHC with a Triton mixer,
-set `qhc_implementation: ascendc` and `qhc_mixer_implementation: triton`.
+The gated QHC blocks and the final mixer both use `qhc_implementation`.
 
 ## Two-device pipeline regression
 

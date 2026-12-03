@@ -112,12 +112,6 @@ class VLMMModelArguments(ModelArguments):
             "(e.g. train.pad_to_length=true) guarantee per-expert counts differ by at most one."
         },
     )
-    skip_video_dummy: bool = field(
-        default=False,
-        metadata={
-            "help": "Skip the Qwen4-Exp video dummy during FSDP training on video-free microbatches across all ranks."
-        },
-    )
     qsa_full_attention: bool = field(
         default=False,
         metadata={
@@ -163,12 +157,6 @@ class VLMModelRuntime(VeOmniModelRuntime):
             if args.ops_implementation.attn_implementation not in ("flash_attention_2", "veomni_flash_attention_2"):
                 raise ValueError("model.qsa_full_attention requires attn_implementation=flash_attention_2.")
             logger.info_rank0("Using full causal FA2 attention instead of QSA; skipping the indexer.")
-        if args.skip_video_dummy:
-            backbone = getattr(self.model, "model", None)
-            if self.model_config.model_type != "qwen4_exp" or not hasattr(backbone, "skip_video_dummy"):
-                raise ValueError("model.skip_video_dummy requires the VeOmni Qwen4-Exp VLM.")
-            backbone.skip_video_dummy = True
-            logger.info_rank0("Skipping the video dummy during FSDP training on video-free microbatches.")
         if args.force_moe_load_balance:
             text_model = (
                 getattr(self.model.model, "language_model", None)

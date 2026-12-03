@@ -1373,7 +1373,6 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
     "qhc_implementation": frozenset({"triton", "ascendc"}),
-    "qhc_mixer_implementation": frozenset({"triton", "ascendc"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "swiglu_mlp_implementation": frozenset(),
@@ -1386,7 +1385,6 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
     "qhc_implementation": frozenset({"triton", "ascendc"}),
-    "qhc_mixer_implementation": frozenset({"triton", "ascendc"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss_valid_only"}),
@@ -1559,17 +1557,13 @@ class OpsImplementationConfig:
     qhc_implementation: Literal["eager", "triton", "ascendc"] = field(
         default="eager",
         metadata={
-            "help": "Qwen4-Exp Hyper-Connection pre-mixing and injection-weight computation. "
+            "help": "Qwen4-Exp gated Hyper-Connection blocks and final mixer. "
             "'eager' preserves the projection modules; 'triton' uses the Ascend 950/A5 BF16 fusion "
             "with native GEMMs; 'ascendc' uses the CANN TextGatedResidual forward and backward "
             "(requires the cann_ops_transformer_qhc_trial package and its custom OPP). "
             "Unsupported hardware, wrapped projections and child-module hooks raise. "
             "Independent of rms_norm_grouped_implementation; defaults to 'eager'."
         },
-    )
-    qhc_mixer_implementation: Optional[Literal["eager", "triton", "ascendc"]] = field(
-        default=None,
-        metadata={"help": "Override the final Qwen4-Exp QHC mixer. Unset inherits qhc_implementation."},
     )
     swiglu_mlp_implementation: Optional[str] = field(
         default=None,
@@ -1825,7 +1819,6 @@ class OpsImplementationConfig:
             ("qsa_indexer_implementation", ("eager", "ascendc")),
             ("rms_norm_grouped_implementation", (None, "eager", "triton")),
             ("qhc_implementation", ("eager", "triton", "ascendc")),
-            ("qhc_mixer_implementation", (None, "eager", "triton", "ascendc")),
         ):
             value = getattr(self, field_name)
             if value not in allowed:

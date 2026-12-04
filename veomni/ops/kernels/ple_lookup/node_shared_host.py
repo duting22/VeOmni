@@ -1,59 +1,99 @@
-"""Sorted one-ID-per-program PLE gather for Ascend 950 mapped host memory."""
+"""Stage frozen CPU embedding rows through pinned memory on Ascend 950."""
+
+from concurrent.futures import ThreadPoolExecutor
 
 import torch
-import triton
-import triton.language as tl
-
-from .._ascend950 import ascend950_device
 
 
-@triton.jit
-def _read_row(
-    address,
-    ids,
-    positions,
-    out,
-    WIDTH: tl.constexpr,
-    COLS: tl.constexpr,
-    LOGICAL: tl.constexpr,
-    STRIDE: tl.constexpr,
-    ROWS: tl.constexpr,
-    WEIGHT_DTYPE: tl.constexpr,
-):
-    i = tl.program_id(0).to(tl.int64)
-    key = tl.load(ids + i).to(tl.int64)
-    dest = tl.load(positions + i).to(tl.int64)
-    valid = (key >= 0) & (key < ROWS)
-    row = tl.where(valid, key, 0)
-    if STRIDE != LOGICAL:
-        row += (row // LOGICAL) * (STRIDE - LOGICAL)
-    weight = address.to(tl.pointer_type(WEIGHT_DTYPE))
-    for block in range(tl.cdiv(WIDTH, COLS)):
-        c = block * COLS + tl.arange(0, COLS)
-        values = tl.load(weight + row * WIDTH + c, mask=c < WIDTH, other=0.0)
-        tl.store(out + dest * WIDTH + c, tl.where(valid, values, 0.0), mask=c < WIDTH)
+class HostLookup:
+    """A microbatch owns its pinned rows for as long as its checkpoint can replay."""
+
+    def __init__(self, reader, ids, dtype):
+        self.reader = reader
+        self.dtype = dtype
+        flat_ids = ids.reshape(-1)
+        host_ids = torch.empty_like(flat_ids, device="cpu", pin_memory=True)
+        self.rows = torch.empty((*ids.shape, reader.weight.size(1)), dtype=dtype, device="cpu", pin_memory=True)
+        stream = reader.stream
+        stream.wait_stream(torch.npu.current_stream(reader.device))
+        with torch.npu.stream(stream):
+            host_ids.copy_(flat_ids, non_blocking=True)
+            flat_ids.record_stream(stream)
+            ids_ready = stream.record_event()
+        self.pending = reader.worker.submit(self._gather_and_transfer, host_ids, ids_ready)
+        self.replay = None
+
+    def _gather_and_transfer(self, ids, ids_ready):
+        with torch.npu.device(self.reader.device):
+            ids_ready.synchronize()
+            self.reader.gather(ids, self.rows)
+            return self._transfer()
+
+    def _transfer(self):
+        stream = self.reader.stream
+        with torch.npu.stream(stream):
+            output = self.rows.to(self.reader.device, non_blocking=True)
+            return output, stream.record_event()
+
+    def prefetch_backward(self, grad):
+        if self.pending is None and self.replay is None:
+            self.replay = self._transfer()
+        return grad
+
+    def take(self):
+        if self.pending is not None:
+            output, ready = self.pending.result()
+            self.pending = None
+        elif self.replay is not None:
+            output, ready = self.replay
+            self.replay = None
+        else:
+            output, ready = self._transfer()
+        current = torch.npu.current_stream(self.reader.device)
+        current.wait_event(ready)
+        output.record_stream(current)
+        return output
 
 
-def sorted_gather(table, ids, output_dtype):
+class HostTableReader:
+    def __init__(self, weight, logical_rows, stride, device):
+        self.weight = weight
+        self.logical_rows = logical_rows
+        self.stride = stride
+        self.device = device
+        self.stream = torch.npu.Stream(device=device)
+        self.worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="ple-lookup")
+        self.scratch = None
+
+    def gather(self, ids, output):
+        # Only the worker accesses scratch. Pinned IDs/results use the caching
+        # host allocator, so overlapping graphs never overwrite each other's rows.
+        valid = (ids >= 0) & (ids < self.weight.size(0) // self.stride * self.logical_rows)
+        indices = torch.where(valid, ids.long(), 0)
+        if self.logical_rows != self.stride:
+            indices += (indices // self.logical_rows) * (self.stride - self.logical_rows)
+        dest = output.view(indices.numel(), self.weight.size(1))
+        rows = dest
+        if dest.dtype != self.weight.dtype:
+            if self.scratch is None or self.scratch.size(0) < indices.numel():
+                self.scratch = self.weight.new_empty(dest.shape)
+            rows = self.scratch[: indices.numel()]
+        torch.index_select(self.weight, 0, indices, out=rows)
+        if not valid.all().item():
+            rows[~valid] = 0
+        if rows is not dest:
+            dest.copy_(rows)
+
+    def close(self):
+        self.worker.shutdown(wait=True)
+        self.stream.synchronize()
+        self.scratch = self.weight = None
+
+
+def prefetch(table, ids, output_dtype):
     if not table.ready or ids.device != table.device or ids.dtype not in (torch.int32, torch.int64):
-        raise ValueError("PLE lookup requires a loaded table and integer IDs on its registered device")
-    dtype = torch.float32 if output_dtype is None else output_dtype
+        raise ValueError("PLE lookup requires a loaded table and integer IDs on its assigned device")
+    dtype = output_dtype or torch.float32
     if dtype not in (torch.bfloat16, torch.float32, torch.float16):
         raise ValueError(f"Unsupported PLE activation dtype: {dtype}")
-    with ascend950_device(ids.device):
-        out = torch.empty((*ids.shape, table.width), device=ids.device, dtype=dtype)
-        if ids.numel():
-            ordered, positions = ids.reshape(-1).sort()
-            _read_row[(ids.numel(),)](
-                table.address,
-                ordered,
-                positions,
-                out,
-                WIDTH=table.width,
-                COLS=min(256, triton.next_power_of_2(table.width)),
-                LOGICAL=table.logical_rows,
-                STRIDE=table.stride,
-                ROWS=table.parts * table.logical_rows,
-                WEIGHT_DTYPE=tl.bfloat16 if getattr(table, "dtype", torch.float32) == torch.bfloat16 else tl.float32,
-            )
-        return out
+    return HostLookup(table.reader, ids, dtype)

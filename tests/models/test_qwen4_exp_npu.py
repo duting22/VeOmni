@@ -1,0 +1,146 @@
+# Copyright 2026 Bytedance Ltd. and/or its affiliates
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Packed Qwen4-Exp attention and frozen PLE tables on Ascend."""
+
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pytest
+import torch
+import torch.distributed as dist
+from safetensors.torch import save_file
+from transformers import AutoConfig
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.tools.launch_utils import torchrun
+from tests.tools.training_utils import make_eager_ops_config
+from veomni.checkpoint.dcp_checkpointer import ModelState
+from veomni.distributed.parallel_state import _init_parallel_state, use_parallel_state
+from veomni.models.configuration_base import as_veomni_config
+from veomni.models.transformers.qwen4_exp.checkpoint_tensor_converter import (
+    create_qwen4_exp_checkpoint_tensor_converter,
+)
+from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_npu as modeling
+from veomni.models.transformers.qwen4_exp.host_ple import NodeSharedPLE, prefetch_host_tables
+from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
+from veomni.ops.kernels.ple_lookup.node_shared_host import prefetch
+from veomni.utils.device import IS_NPU_AVAILABLE
+from veomni.utils.save_safetensor_utils import get_model_save_state
+
+
+@pytest.fixture(autouse=True)
+def _require_ascend950():
+    if not IS_NPU_AVAILABLE or not Ascend950KernelRequirement().matches():
+        pytest.skip("Requires Ascend 950")
+
+
+def _config():
+    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy").text_config
+    config.qsa_full_attention = True
+    config.num_attention_heads, config.num_key_value_heads, config.head_dim = 4, 2, 128
+    config.hidden_size = 256
+    config.attention_dropout = 0.0
+    config.rope_parameters.update(mrope_section=[8, 4, 4], partial_rotary_factor=0.25)
+    config = as_veomni_config(config, validate=False)
+    config._set_ops_implementation(
+        make_eager_ops_config(attn_implementation="flash_attention_2", ple_lookup_implementation="node_shared_host")
+    )
+    return config
+
+
+def _parallel_states():
+    unsharded = _init_parallel_state(dp_size=2, dp_shard_size=2, device_type="npu")
+    ulysses = _init_parallel_state(ulysses_size=2, device_type="npu", name="ulysses")
+    return unsharded, ulysses
+
+
+def _check_shared_ple(tmp_path):
+    rank = dist.get_rank()
+    device = torch.device("npu", rank)
+    group = dist.new_group(backend="gloo")
+    unsharded, ulysses = _parallel_states()
+    config = _config()
+    config.ple_layer_ids = [2, 4]  # Only layer 2 exists in this two-layer model.
+    model = torch.nn.Module()
+    model.config = config
+    model.proj = torch.nn.Linear(8, 8, device=device)
+    embedding = modeling.Qwen4ExpTextNGramEmbedding(config, config.ple_embed_dim, 1).to(device)
+    model.embedding = embedding
+    model.layers = [None, SimpleNamespace(ple=SimpleNamespace(ple_embedding=embedding))]
+    rows, width = embedding.rows_per_checkpoint_shard, embedding.host_width
+    parts = config.split_ngram_parts
+    weight = torch.arange(parts * rows * width, dtype=torch.float32).view(-1, width) / 31
+    keys = [f"embedding.ngram_embedding.shard_{i}.weight" for i in range(parts)]
+    if rank == 0:
+        save_file(dict(zip(keys, weight.chunk(parts), strict=True)), str(tmp_path / "model.safetensors"))
+    ids = torch.arange(11, 27, device=device)[None]
+    cu = torch.tensor([0, 3, 13, 16], dtype=torch.int32, device=device)
+    with use_parallel_state(unsharded):
+        expected_ids = embedding.ngram_ids(ids, None, cu, None).chunk(2, dim=1)[rank]
+    expected_rows = weight[expected_ids.cpu().long()].bfloat16()
+    for dtype in (torch.float32, torch.bfloat16):
+        storage = NodeSharedPLE(model, tmp_path, group, dtype)
+        model._node_shared_ple = storage
+        try:
+            table = embedding.host_table
+            assert set(storage.checkpoint_views()) == set(keys[rank::2])
+            converter = create_qwen4_exp_checkpoint_tensor_converter(model)
+            for key in keys:
+                assert converter.should_skip_without_loading(key)
+                converter.record_skip_without_loading(key)
+            assert converter.ignored_mtp_tensors == 0
+            assert not converter.should_skip_without_loading("proj.weight")
+            assert not set(keys).intersection(ModelState(model, trainable_only=True).state_dict())
+            exported = get_model_save_state(model, dict.fromkeys(keys, 0))
+            assert set(exported) == set(keys[rank::2])
+            for i in range(rank, parts, 2):
+                torch.testing.assert_close(exported[keys[i]], weight.chunk(parts)[i].bfloat16())
+            for view in storage.checkpoint_views(loading=True).values():
+                assert view.dtype == dtype and view.untyped_storage().nbytes() == view.nbytes
+            # Replay the first request after a second lookup has used the reader's scratch space.
+            with patch.object(table.reader, "gather", wraps=table.reader.gather) as gather:
+                with use_parallel_state(ulysses):
+                    requests = prefetch_host_tables(model, ids.chunk(2, dim=1)[rank], torch.bfloat16, cu)
+                assert set(requests) == {1}
+                req = requests[1]
+                edge = torch.tensor([-1, rows - 1, rows, parts * rows], dtype=torch.int32, device=device)
+                other = prefetch(table, edge, torch.bfloat16)
+                target = torch.zeros(4, width, dtype=torch.bfloat16)
+                target[1:3] = weight[rows - 1 : rows + 1]
+                torch.testing.assert_close(other.take().cpu(), target)
+                torch.testing.assert_close(req.take().cpu(), expected_rows)
+                grad = torch.ones(1, device=device)
+                assert req.prefetch_backward(grad) is grad
+                torch.testing.assert_close(req.take().cpu(), expected_rows)
+                assert gather.call_count == 2
+                torch.testing.assert_close(gather.call_args_list[0].args[0], expected_ids.cpu().flatten())
+            storage.begin_restore()
+            with pytest.raises(ValueError, match="loaded table"):
+                prefetch(table, edge, torch.bfloat16)
+            checkpoint = ModelState(model, loading=True)
+            state = checkpoint.state_dict()
+            for key in keys[rank::2]:
+                state[key] = torch.full_like(state[key], rank + 1)
+            checkpoint.load_state_dict(state)
+            # The other process owns the adjacent checkpoint shard in this shared mapping.
+            actual = prefetch(table, edge, torch.float32).take().cpu()
+            torch.testing.assert_close(actual[:, 0], torch.tensor([0.0, 1.0, 2.0, 0.0]))
+        finally:
+            storage.close()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
+def test_node_shared_ple_lookup_replay_and_restore(tmp_path):
+    torchrun(_check_shared_ple, 2, tmp_path)

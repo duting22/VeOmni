@@ -29,14 +29,15 @@ PLE layer, rounded to a page. The full 128-part, width-160 example needs
 and other shared-memory users. For example, use `docker run --shm-size=256g`
 for one full-size layer and check the available space inside the container
 with `df -h /dev/shm`. The node leader reserves the space and loads
-the dense HF safetensors in chunks. Workers map the same file, register it with
-ACL in their own device contexts and keep the mapping until training ends.
+the dense HF safetensors in chunks. Workers map the same file for CPU lookup.
 
-Each rank sorts its final, head-offset n-gram IDs on its NPU. The Triton kernel
-reads rows in the mapping's storage dtype and writes them in original token and
-head order using the requested activation dtype. PLE lookup adds no inter-rank
-collective. Any input halo exchange configured for sequence parallelism still
-occurs before the lookup.
+On packed VLM training inputs each rank derives n-gram IDs before vision encoding.
+A CPU worker gathers rows in token and head order, converts them to the activation
+dtype and stages them in pinned memory for asynchronous transfer to its NPU.
+Each checkpointed PLE layer reuses its microbatch's pinned rows on replay.
+The next decoder block can start that transfer during backward. Inputs requiring
+text-side mask or sequence-parallel halo preparation start the lookup in the text
+model. The table lookup itself requires no inter-rank collective.
 
 DCP saves the padded shards in their storage dtype once across the job, along with the
 ordinary model and optimizer state. A host-mode resume reads each shard once

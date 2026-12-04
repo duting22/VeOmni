@@ -144,6 +144,7 @@ from veomni.models.loss_utils import ForCausalLMLoss, load_balancing_loss
 
 # Additional imports for patches
 from veomni.models.modeling_base import VeOmniPreTrainedModel as PreTrainedModel
+from veomni.models.transformers.qwen4_exp.host_ple import prefetch_host_tables
 from veomni.models.transformers.qwen4_exp.packed_ple import (
     correct_packed_ple_convolution,
     local_packed_boundary_indices,
@@ -1986,16 +1987,7 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
         return returned_output
         # --- Patch.3 ---
 
-    def forward(
-        self,
-        input_ids: torch.Tensor,
-        past_key_values: Cache | None,
-        output_dtype: torch.dtype | None = None,
-        cu_seq_lens_q: torch.Tensor | None = None,
-        packed_seq_lens: list[int] | tuple[int, ...] | None = None,
-        packed_positions: torch.Tensor | None = None,
-    ) -> torch.Tensor:
-        del packed_seq_lens
+    def ngram_ids(self, input_ids, past_key_values, cu_seq_lens_q, packed_positions):
         if cu_seq_lens_q is not None and packed_positions is None:
             parallel_state = get_parallel_state()
             sp_enabled, _, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
@@ -2072,7 +2064,22 @@ class Qwen4ExpTextNGramEmbedding(nn.Module):
             ngram_ids = torch.remainder(mixed_ids.unsqueeze(-1), head_vocab_sizes.view(1, 1, -1))
             blocks.append(ngram_ids + head_offsets.view(1, 1, -1))
 
-        ngram_ids = torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
+        return torch.cat(blocks, dim=-1)[:, -input_ids.shape[1] :]
+
+    def forward(
+        self,
+        input_ids: torch.Tensor,
+        past_key_values: Cache | None,
+        output_dtype: torch.dtype | None = None,
+        cu_seq_lens_q: torch.Tensor | None = None,
+        packed_seq_lens: list[int] | tuple[int, ...] | None = None,
+        packed_positions: torch.Tensor | None = None,
+        host_lookup_request=None,
+    ) -> torch.Tensor:
+        del packed_seq_lens
+        if host_lookup_request is not None and host_lookup_request.dtype == output_dtype:
+            return host_lookup_request.take().flatten(-2)
+        ngram_ids = self.ngram_ids(input_ids, past_key_values, cu_seq_lens_q, packed_positions)
         if getattr(self, "host_lookup", None) is not None:
             if self.host_table is None:
                 raise RuntimeError("The node-shared PLE table has not been loaded.")
@@ -2228,6 +2235,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         packed_positions: torch.Tensor | None = None,
         packed_boundary_indices: torch.Tensor | None = None,
+        host_lookup_request=None,
     ) -> torch.Tensor:
         if packed_positions is not None and past_key_values is not None:
             raise NotImplementedError("Packed PLE boundaries cannot be combined with cached PLE state.")
@@ -2241,6 +2249,7 @@ class Qwen4ExpTextPLELayer(nn.Module):
             cu_seq_lens_q=cu_seq_lens_q,
             packed_seq_lens=packed_seq_lens,
             packed_positions=packed_positions,
+            host_lookup_request=host_lookup_request,
         )
         # --- Patch.1 ---
         key_normed = self.norm_key(self.key_proj(embeddings)).unflatten(-1, (self.hc_count, self.hidden_size))
@@ -2307,6 +2316,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         packed_seq_lens: list[int] | tuple[int, ...] | None = None,
         ple_packed_positions: torch.Tensor | None = None,
         ple_packed_boundary_indices: torch.Tensor | None = None,
+        host_lookup_request=None,
         qsa_metadata: PreparedQSAMetadata | None = None,
         round_robin_ids: torch.Tensor | None = None,
         gdn_metadata: PackedGDNMetadata | None = None,
@@ -2329,6 +2339,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 packed_seq_lens=packed_seq_lens,
                 packed_positions=ple_packed_positions,
                 packed_boundary_indices=ple_packed_boundary_indices,
+                host_lookup_request=host_lookup_request,
             )
         # --- Patch.1 ---
 
@@ -2627,6 +2638,18 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             eos_token_id = eos_token_id[0] if isinstance(eos_token_id, list) else eos_token_id
             ple_input_ids = torch.where(conv_mask.bool(), ple_input_ids, eos_token_id)
 
+        host_requests = kwargs.pop("ple_host_requests", None)
+        if cache_active:
+            host_requests = None
+        elif (
+            host_requests is None
+            and getattr(getattr(self.config, "ops_config", None), "ple_lookup_implementation", None)
+            == "node_shared_host"
+        ):
+            host_requests = prefetch_host_tables(
+                self, ple_input_ids, inputs_embeds.dtype, cu_seq_lens_q, ple_packed_positions
+            )
+
         hidden_states = inputs_embeds
         position_embeddings = self.rotary_emb(hidden_states, position_ids)
         hidden_states = hidden_states.repeat(1, 1, self.config.hc_count)
@@ -2657,7 +2680,7 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             kwargs["round_robin_ids"] = _qwen4_exp_round_robin_ids(
                 self, inputs_embeds.shape[0] * inputs_embeds.shape[1], ep_rank, inputs_embeds.device
             )
-        for decoder_layer in self.layers[: self.config.num_hidden_layers]:
+        for index, decoder_layer in enumerate(self.layers[: self.config.num_hidden_layers]):
             hidden_states = decoder_layer(
                 hidden_states,
                 position_embeddings=position_embeddings,
@@ -2671,9 +2694,15 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
                 gdn_metadata=gdn_metadata,
                 ple_packed_positions=ple_packed_positions,
                 ple_packed_boundary_indices=ple_packed_boundary_indices,
+                host_lookup_request=host_requests.get(index) if host_requests else None,
                 qsa_metadata=qsa_metadata,
                 **kwargs,
             )
+            # Start the replay copy while the next decoder block runs backward.
+            if host_requests and index - 1 in host_requests and hidden_states.requires_grad:
+                layer = self.layers[index - 1]
+                if layer.training and layer.gradient_checkpointing:
+                    hidden_states.register_hook(host_requests[index - 1].prefetch_backward)
         # --- Patch.4 ---
 
         hidden_states = self.hyper_connection_mixer(hidden_states)
@@ -3809,6 +3838,44 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
         image_mask = image_mask.bool()
         video_mask = video_mask.bool()
 
+        # Restore placeholder IDs before ViT. PLE and the text model use the
+        # same local token IDs even when the collator supplied global SP masks.
+        ple_input_ids = local_ple_input_ids
+        if ple_input_ids is not None:
+            local_image_mask = (
+                slice_input_tensor(image_mask, dim=1, padding=False, group=sp_group) if sp_enabled else image_mask
+            )
+            local_video_mask = (
+                slice_input_tensor(video_mask, dim=1, padding=False, group=sp_group) if sp_enabled else video_mask
+            )
+            ple_input_ids.masked_fill_(local_image_mask, self.config.image_token_id)
+            ple_input_ids.masked_fill_(local_video_mask, self.config.video_token_id)
+
+        text_config = self.config.text_config
+        if (
+            ple_input_ids is not None
+            and getattr(getattr(text_config, "ops_config", None), "ple_lookup_implementation", None)
+            == "node_shared_host"
+            and not sp_enabled
+            and past_key_values is None
+            and not kwargs.get("use_cache")
+            and "cu_seq_lens_q" in lm_kwargs
+        ):
+            # Match the recurrent mask's padding semantics without synchronizing
+            # the device to check whether the supplied mask consists of all ones.
+            mask = None
+            if isinstance(attention_mask, dict):
+                mask = attention_mask.get("linear_attention")
+            elif attention_mask is not None and attention_mask.ndim == 2 and ple_input_ids.size(1) > 1:
+                mask = attention_mask[:, -ple_input_ids.size(1) :]
+            prepared_ids = ple_input_ids
+            if mask is not None:
+                eos = text_config.eos_token_id
+                prepared_ids = torch.where(mask.bool(), ple_input_ids, eos[0] if isinstance(eos, list) else eos)
+            lm_kwargs["ple_host_requests"] = prefetch_host_tables(
+                self.language_model, prepared_ids, inputs_embeds.dtype, lm_kwargs["cu_seq_lens_q"]
+            )
+
         if pixel_values is not None:
             # --- Patch.6: Run the patched vision model and scatter image features. ---
             with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
@@ -3868,27 +3935,6 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                 padding=False,
                 group=sp_group,
             )
-            image_mask = slice_input_tensor(
-                image_mask,
-                dim=1,
-                padding=False,
-                group=sp_group,
-            )
-            video_mask = slice_input_tensor(
-                video_mask,
-                dim=1,
-                padding=False,
-                group=sp_group,
-            )
-
-        ple_input_ids = None
-        # Multimodal preprocessing previously zeroed out the image/video placeholders;
-        # PLE needs to restore the real model tokens.
-        if local_ple_input_ids is not None:
-            ple_input_ids = local_ple_input_ids
-            ple_input_ids.masked_fill_(image_mask, self.config.image_token_id)
-            ple_input_ids.masked_fill_(video_mask, self.config.video_token_id)
-
         if position_ids is None:
             if sp_enabled:
                 raise ValueError("Qwen4-Exp Ulysses/CP requires precomputed position_ids from the data collator.")

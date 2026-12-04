@@ -57,7 +57,7 @@ def get_device_flops(unit="T"):
     elif "H20" in device_name:
         flops = 148e12
     elif device_name.startswith(("Ascend950", "Ascend910_95")):
-        flops = 486e12
+        flops = 432e12  # Dense BF16 peak of the 32-Cube-core 950DT.
     elif "910B" in device_name or "910_93" in device_name:
         flops = 354e12
     elif "GB200" in device_name:

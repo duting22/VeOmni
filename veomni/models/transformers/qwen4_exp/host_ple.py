@@ -13,7 +13,8 @@ import torch
 import torch.distributed as dist
 from safetensors import safe_open
 
-from veomni.ops.kernels._ascend950 import ascend950_device, require_ascend950
+from veomni.ops.kernels._ascend950 import require_ascend950
+from veomni.ops.kernels.ple_lookup.node_shared_host import HostTableReader, prefetch
 
 
 class HostTable:
@@ -27,7 +28,7 @@ class HostTable:
         self.width = module.host_width
         self.prefix = prefix
         self.device = device
-        self.address = None
+        self.reader = None
         self.ready = False
         self.views = {}
 
@@ -37,11 +38,19 @@ class HostTable:
 
     def map_views(self, mapping):
         count = self.stride * self.width
+        weight = torch.frombuffer(mapping, dtype=self.dtype, count=self.parts * count).view(-1, self.width)
+        self.reader = HostTableReader(weight, self.logical_rows, self.stride, self.device)
         for i in range(self.parts):
-            name = f"{self.prefix}.shard_{i}.weight"
-            self.views[name] = torch.frombuffer(
+            # A checkpoint shard has its own storage extent. Serializing a
+            # single view must never pull in the entire node's table.
+            self.views[f"{self.prefix}.shard_{i}.weight"] = torch.frombuffer(
                 mapping, dtype=self.dtype, count=count, offset=i * count * self.dtype.itemsize
             ).view(self.stride, self.width)
+
+    def close(self):
+        self.ready = False
+        self.reader.close()
+        self.views.clear()
 
     def load_hf(self, root):
         index = root / "model.safetensors.index.json"
@@ -74,30 +83,20 @@ class HostTable:
                     target[start:end].copy_(source[start:end])
                 # The fresh tmpfs allocation already contains zeros in the padding.
 
-    def register(self, length, stack):
-        import acl
 
-        def check(status):
-            if status:
-                raise RuntimeError(f"PLE host mapping failed with ACL status {status}: {acl.get_recent_err_msg()}")
-
-        base = next(iter(self.views.values())).data_ptr()
-        with ascend950_device(self.device):
-            check(acl.rt.host_register_v2(base, length, 2))  # ACL_HOST_REG_MAPPED
-
-            def unregister():
-                with ascend950_device(self.device):
-                    torch.npu.synchronize(self.device)
-                    check(acl.rt.host_unregister(base))
-                    self.ready = False
-                    self.address = None
-                    self.views.clear()
-
-            stack.callback(unregister)
-            self.address, status = acl.rt.host_get_device_pointer(base, 0)
-            check(status)
-            if not self.address:
-                raise RuntimeError("ACL returned a null PLE device pointer")
+def prefetch_host_tables(text_model, input_ids, dtype, cu_seq_lens_q, packed_positions=None):
+    requests = {}
+    for layer_id in text_model.config.ple_layer_ids:
+        index = layer_id - 1
+        if index >= text_model.config.num_hidden_layers:
+            continue
+        embedding = text_model.layers[index].ple.ple_embedding
+        table = embedding.host_table
+        if table is None:
+            raise RuntimeError("The node-shared PLE table has not been loaded.")
+        ids = embedding.ngram_ids(input_ids, None, cu_seq_lens_q, packed_positions)
+        requests[index] = prefetch(table, ids, dtype)
+    return requests
 
 
 class NodeSharedPLE:
@@ -107,7 +106,7 @@ class NodeSharedPLE:
         self.tables = []
         local_rank = dist.get_rank(group)
         device = torch.device("npu", torch.npu.current_device())
-        with ExitStack() as registrations:
+        with ExitStack() as resources:
             for name, module in model.named_modules():
                 if getattr(module, "host_lookup", None) is None:
                     continue
@@ -136,9 +135,9 @@ class NodeSharedPLE:
                         with open(info[0], "r+b") as handle:
                             region = mmap.mmap(handle.fileno(), length, access=mmap.ACCESS_WRITE)
                         table.map_views(region)
+                        resources.callback(table.close)
                         if local_rank == 0 and checkpoint:
                             table.load_hf(Path(checkpoint))
-                        table.register(length, registrations)
                     except Exception as exc:
                         error = repr(exc)
                     errors = [None] * dist.get_world_size(group)
@@ -150,7 +149,7 @@ class NodeSharedPLE:
                 self.tables.append(table)
             if not self.tables:
                 raise ValueError("node_shared_host requires at least one Qwen4-Exp PLE layer")
-            self.close = weakref.finalize(model, registrations.pop_all().close)
+            self.close = weakref.finalize(model, resources.pop_all().close)
 
     def checkpoint_views(self, loading=False):
         group = self.group if loading else dist.group.WORLD
@@ -170,6 +169,7 @@ class NodeSharedPLE:
     def begin_restore(self):
         for table in self.tables:
             table.ready = False
+            table.reader.worker.submit(lambda: None).result()
         torch.npu.synchronize(self.tables[0].device)
         dist.barrier(group=self.group)
 

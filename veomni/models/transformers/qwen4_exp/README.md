@@ -80,6 +80,13 @@ users. For example, for one full-size layer, pass `--shm-size=256g` to
 check the available space with `df -h /dev/shm` inside each training
 container before launch.
 
+Each rank gathers its selected rows on a CPU worker and transfers the result
+from pinned memory in the activation dtype. Packed VLM training starts the
+lookup before vision encoding when the token IDs and boundaries are available.
+The pinned result belongs to the microbatch and is reused by its checkpointed
+layer during backward. Allow additional host memory for the per-rank gather
+workspace and the pinned rows of live microbatches.
+
 ### Round-robin MoE routing for benchmarks
 
 Enable deterministic round-robin expert selection with

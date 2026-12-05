@@ -370,6 +370,7 @@ class VLMTrainer:
             seq_classification=seq_classification,
             data_collate_info=data_collate_info,
             metadata_collate_func=metadata_collate_func,
+            preserve_pin_memory=self.base.args.data.preserve_pin_memory,
         )
 
     def on_train_begin(self):

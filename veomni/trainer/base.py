@@ -452,6 +452,7 @@ class BaseTrainer(Stateful, ABC):
         self.collate_fn = MainCollator(
             pad_to_length=pad_to_length,
             seq_classification=seq_classification,
+            preserve_pin_memory=self.args.data.preserve_pin_memory,
         )
 
     def _build_dataloader(self):

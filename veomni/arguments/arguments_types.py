@@ -2202,6 +2202,10 @@ class DataArguments:
         default=200,
         metadata={"help": "Buffer size for dynamic batch size."},
     )
+    preserve_pin_memory: bool = field(
+        default=False,
+        metadata={"help": "Preserve pinned CPU storage when concatenating tensors during packing and padding."},
+    )
     text_keys: str = field(
         default=None,
         metadata={"help": "Key to get text from the training data."},

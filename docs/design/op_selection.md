@@ -648,6 +648,73 @@ raise during config validation or op binding.
 
 On Ascend, `megamoe_npu` requires EP, unclipped SwiGLU, and the optional `hyper_multicore` wheel. Source the installed wheel's `hyper_multicore/lib/set_env.bash` on each node before launching training.
 
+#### Optional MegaMoE tuning on Ascend
+
+`VEOMNI_MEGAMOE_TUNING` accepts one JSON object. Set it before launching all
+workers, with the same value on every EP rank, and keep it fixed for the job.
+It affects only `moe_implementation: megamoe_npu`. The environment is not part
+of the model checkpoint: save the preset with your run configuration and apply
+it again on resume. The effective options are logged when an executor is created.
+Unset the variable, or use `{}`, to retain this branch's existing defaults.
+
+```bash
+export VEOMNI_MEGAMOE_TUNING='{"dispatch_mode":"pull","dispatch_split":16384,"combine_split":16384,"queue_ready_lookahead":8,"activation_lanes":32}'
+# Run the existing distributed training launcher, unchanged.
+```
+
+| JSON key | VeOmni default | Meaning |
+| --- | --- | --- |
+| `dispatch_mode` | `"push"` | `push` writes tokens to the destination; `pull` reads them from the source. Combine uses writes in both modes. |
+| `dispatch_split` | `4096` | Rows per dispatch communication task, in both forward and backward. Positive multiple of 128. |
+| `combine_split` | `4096` | Rows per combine communication task. Positive multiple of 128. |
+| `queue_ready_lookahead` | `8` | Scan up to this many queued tasks for one whose dependencies are ready. `0` uses FIFO; `1` checks the head. |
+| `initial_capacity_factor` | `null` | Push receive-buffer initial capacity multiplier; upstream selects 1.25. Explicit values must be finite and at least 1. Pull rejects an explicit factor. |
+| `capacity_growth_factor` | `null` | Push receive-buffer growth multiplier; upstream selects 1.25. Same value constraints as the initial factor. |
+| `activation_lanes` | `null` | Experimental number of persistent SwiGLU/SwiGLUGrad tasks **per local expert**, applied to forward and backward plans. |
+
+Unspecified keys retain the defaults above; unknown keys and malformed JSON
+raise an error. Public option validation remains with HyperMulticore. Upstream's
+own split default is 128; VeOmni already overrides it to 4096. A split of 16384
+is a communication tile size, **not** a required sequence length or input padding.
+Larger tiles reduce task count but can reduce communication overlap, so the best
+choice depends on EP size, routing and inter-node transport.
+
+`activation_lanes` uses a private adapter validated for Ascend A5 BF16 and
+HyperMulticore build `1065f23ed66929b45baa8c2de3168cd825862b35`. Other builds or
+architectures reject this option; omit it to use public tuning alone. It retains
+128-row activation tiles. Each persistent lane loops through the actual expert
+rows in strides of `activation_lanes`; 32 lanes do not cap an expert at 4096 rows
+and do not drop tokens. It changes activation task count and dependency credits,
+not the global dense/compact lowering policy. The adapter scopes graph-factory
+overrides to synchronous plan construction and restores them afterwards. It also
+covers new token buckets, capacity growth and backward plans. Installed package
+files are never modified.
+
+Use the checked-in presets on **each of the four nodes**:
+
+```bash
+source configs/megamoe/ep32_presets.sh pull16k_lanes32
+# Then invoke your existing four-node / 32-device launcher.
+```
+
+| Preset | Dispatch | Dispatch/combine rows | Activation lanes | Purpose |
+| --- | --- | --- | --- | --- |
+| `baseline` | push | 4096 / 4096 | upstream | Existing branch behavior |
+| `baseline_lanes32` | push | 4096 / 4096 | 32 | Change only activation planning from baseline |
+| `pull4k` | pull | 4096 / 4096 | upstream | Isolate the dispatch mode change |
+| `pull16k` | pull | 16384 / 16384 | upstream | Public tuning candidate |
+| `pull16k_lanes32` | pull | 16384 / 16384 | 32 | Compare activation planning with `pull16k` |
+| `pull16k_lanes16` | pull | 16384 / 16384 | 16 | Check the lower lane count on EP32 |
+| `pull16k_lanes64` | pull | 16384 / 16384 | 64 | Check the higher lane count on EP32 |
+
+All presets use lookahead 8. These are EP32 candidates, not a proven EP32 optimum.
+Start with baseline, baseline_lanes32, pull16k and pull16k_lanes32, then compare 16/64 lanes if the
+activation override helps. Hold EP size, model, tokens per rank, microbatching,
+FSDP, PLE, transport and checkpointing constant. Warm up before measuring several
+steady-state steps, and compare total step time plus forward/recompute/backward
+MoE time and loss/gradient consistency. Do not choose solely by forward time or
+Cube utilization. Remove the override with `unset VEOMNI_MEGAMOE_TUNING`.
+
 Patched experts modules construct `VeomniOp("moe_experts", variant, config.ops_config.moe_implementation)`
 in `__init__` and always call that handle. `eager` is a registered row, not a
 separate `ModuleList` fork. LoRA experts follow the wrapped module's

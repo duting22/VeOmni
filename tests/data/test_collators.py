@@ -37,6 +37,42 @@ def features_two_samples():
     return [f1, f2]
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1, device="accelerator"))
+@pytest.mark.parametrize("preserve", [False, True])
+def test_packing_keeps_pinned_output_only_when_requested(monkeypatch, preserve):
+    from veomni.data import data_collator
+    from veomni.utils.device import IS_CUDA_AVAILABLE
+
+    if not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE):
+        pytest.skip("Requires a host pinning allocator")
+    monkeypatch.setattr(data_collator, "get_parallel_state", lambda: _fake_ps(sp_enabled=False))
+    pack = data_collator.PackingCollator(preserve_pin_memory=preserve)
+    pixels = torch.arange(12, dtype=torch.float32).view(3, 4).pin_memory()
+    features = [
+        {
+            "input_ids": torch.tensor([1, 2]).pin_memory(),
+            "attention_mask": torch.ones(2, dtype=torch.long),
+            "labels": torch.tensor([1, 2]),
+            "pixel_values": part,
+        }
+        for part in pixels.split([1, 2])
+    ]
+    batch = data_collator.MainCollator(preserve_pin_memory=preserve)(features)
+    torch.testing.assert_close(batch["pixel_values"], pixels)
+    torch.testing.assert_close(batch["labels"], torch.tensor([[1, 2, IGNORE_INDEX, 2]]))
+    assert batch["pixel_values"].is_pinned() == preserve
+    assert batch["input_ids"].is_pinned() == preserve
+    assert not batch["labels"].is_pinned()
+    padded = pack.pad_feature_to_length(pixels, dim=0, pad_value=-1, pad_size=2)
+    torch.testing.assert_close(padded, torch.cat([pixels, torch.full((2, 4), -1.0)]))
+    assert padded.is_pinned() == preserve
+    # The out= variant of torch.cat cannot be used for differentiable inputs.
+    pixels.requires_grad_()
+    out = pack.pad_feature_to_length(pixels, dim=0, pad_size=1)
+    out.sum().backward()
+    torch.testing.assert_close(pixels.grad, torch.ones_like(pixels))
+
+
 def test_mtp_labels_pack_on_the_sequence_dim_without_crossing_samples(monkeypatch):
     import veomni.data.data_collator as m
 

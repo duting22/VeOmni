@@ -48,6 +48,24 @@ logger = logging.get_logger(__name__)
 _LINEAR_ATTN_TAIL_PADDING_LENGTH = "_linear_attn_tail_padding_length"
 
 
+def _cat_preserving_pin_memory(tensors: Sequence[torch.Tensor], dim: int = 0) -> torch.Tensor:
+    """Preserve the first input's pinned memory when packing homogeneous CPU data."""
+    first = tensors[0]
+    if not first.is_pinned() or any(
+        tensor.device.type != "cpu" or tensor.dtype != first.dtype or tensor.requires_grad for tensor in tensors
+    ):
+        return torch.cat(tensors, dim=dim)
+
+    # Main-process packing runs after DataLoader pinning. A regular cat would
+    # allocate pageable memory, making the subsequent non-blocking H2D copy wait
+    # on Host staging. Write directly into pinned storage without another copy.
+    # Padding inherits the feature's pinning even though the pad is pageable.
+    shape = list(first.shape)
+    shape[dim] = sum(tensor.size(dim) for tensor in tensors)
+    output = torch.empty(shape, dtype=first.dtype, device=first.device, pin_memory=True)
+    return torch.cat(tensors, dim=dim, out=output)
+
+
 def add_flash_attention_kwargs_from_position_ids(
     batch: Dict[str, "torch.Tensor"],
     linear_attn_tail_padding_length: int = 0,
@@ -240,9 +258,11 @@ class PackingCollator(DataCollator):
     # Model-provided hook (see ``MetadataCollateFunc``). ``None`` for text
     # models / pipelines without multimodal metadata — then this is a no-op.
     metadata_collate_func: Optional[MetadataCollateFunc] = None
+    preserve_pin_memory: bool = False
 
     def __post_init__(self):
         self.sp_enabled = get_parallel_state().sp_enabled
+        self._cat = _cat_preserving_pin_memory if self.preserve_pin_memory else torch.cat
 
     def pad_feature_to_length(
         self,
@@ -254,7 +274,7 @@ class PackingCollator(DataCollator):
         pad_shape = list(feature.shape)
         pad_shape[dim] = pad_size
         pad = torch.full(pad_shape, fill_value=pad_value, dtype=feature.dtype, device=feature.device)
-        return torch.cat((feature, pad), dim=dim)
+        return self._cat((feature, pad), dim=dim)
 
     def pad_batch_to_length(self, batch: Dict[str, torch.Tensor]) -> torch.Tensor:
         seq_len = batch["input_ids"].shape[-1]
@@ -290,7 +310,7 @@ class PackingCollator(DataCollator):
             if collate_info is None:
                 try:
                     if key.split("_")[0] in MODALITY:
-                        batch[key] = torch.cat(batch[key], dim=0)
+                        batch[key] = self._cat(batch[key], dim=0)
                     else:
                         batch[key] = default_collate(batch[key])
                 except Exception:
@@ -304,7 +324,7 @@ class PackingCollator(DataCollator):
                     for i in range(1, len(batch[key])):
                         batch[key][i][0] = IGNORE_INDEX
 
-                batch[key] = torch.cat(batch[key], dim=pack_dim)
+                batch[key] = self._cat(batch[key], dim=pack_dim)
                 if pack_dim == -1:
                     batch[key] = batch[key].unsqueeze(0)
 
@@ -337,10 +357,12 @@ class SequenceParallelCollator(DataCollator):
     # Model-provided hook (see ``MetadataCollateFunc``). ``None`` for text
     # models / pipelines without multimodal metadata — then this is a no-op.
     metadata_collate_func: Optional[MetadataCollateFunc] = None
+    preserve_pin_memory: bool = False
 
     def __post_init__(self):
         self.sp_size = get_parallel_state().sp_size
         self.sp_rank = get_parallel_state().sp_rank
+        self._cat = _cat_preserving_pin_memory if self.preserve_pin_memory else torch.cat
 
     def sp_slice(self, key: str, feature: torch.Tensor, dim: int = -1) -> torch.Tensor:
         if isinstance(feature, list):
@@ -381,7 +403,7 @@ class SequenceParallelCollator(DataCollator):
             pad_shape = list(feature.shape)
             pad_shape[dim] = pad_size
             pad = torch.full(pad_shape, fill_value=pad_value, dtype=feature.dtype, device=feature.device)
-            return torch.cat((feature, pad), dim=dim)
+            return self._cat((feature, pad), dim=dim)
 
     def __call__(self, batch: Dict[str, Union[torch.Tensor, List[torch.Tensor]]]) -> Dict[str, torch.Tensor]:
         if not self.seq_classification:
@@ -448,6 +470,7 @@ class MainCollator(DataCollator):
     pad_to_length: bool = False
     seq_classification: bool = False
     metadata_collate_func: Optional[MetadataCollateFunc] = None
+    preserve_pin_memory: bool = False
 
     """
     Data collator pipeline with a unified collate info.
@@ -463,6 +486,8 @@ class MainCollator(DataCollator):
             Optional model-provided hook (``model.get_metadata_collate_func()``)
             that derives ``multimodal_metadata`` from the packed + SP-padded
             batch. ``None`` for text models. See ``MetadataCollateFunc``.
+        preserve_pin_memory:
+            Keep pinned inputs in pinned memory through packing and padding.
     """
 
     def __post_init__(self):
@@ -496,6 +521,7 @@ class MainCollator(DataCollator):
                 pad_to_length=self.pad_to_length,
                 seq_classification=self.seq_classification,
                 metadata_collate_func=self.metadata_collate_func,
+                preserve_pin_memory=self.preserve_pin_memory,
             )
         )
         if get_parallel_state().sp_enabled:
@@ -504,6 +530,7 @@ class MainCollator(DataCollator):
                     collate_infos=self.collate_infos,
                     seq_classification=self.seq_classification,
                     metadata_collate_func=self.metadata_collate_func,
+                    preserve_pin_memory=self.preserve_pin_memory,
                 )
             )
         logger.info_rank0(self.log_collate_infos())

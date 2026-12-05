@@ -427,6 +427,7 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | multisource_datasets_type | `str` | `"interleave"` | Dataset builder when `train_path` is a YAML. Built-in value: `"interleave"`. |
 | source_name | `str` | `None` | Dataset name. Loaded from multisource YAML if multisource is enabled. |
 | dyn_bsz_buffer_size | `int` | `200` | Buffer size for dynamic batch size. |
+| preserve_pin_memory | `bool` | `False` | Preserve pinned CPU storage when packing or padding homogeneous tensors in the text and VLM collators. The default uses ordinary `torch.cat`. The DataLoader's `pin_memory` setting is independent. |
 | text_keys | `str` | `None` | Key to retrieve text from data. Auto-resolved: `"content_split"` for plaintext, `"messages"` for conversation, `"text"` for classification, `"chosen"` for DPO. |
 | max_seq_len | `int` | `2048` | Maximum sequence length. |
 | silent_exception | `bool` | `False` | Whether to ignore exceptions when loading data. |

@@ -21,6 +21,23 @@ import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.ops.kernels.moe_experts.standard import megamoe
+from veomni.ops.kernels.moe_experts.standard.megamoe_tuning import TUNING_ENV, parse_overrides
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "raw",
+    [
+        "null",
+        '{"unknown":1}',
+        '{"activation_lanes":true}',
+        '{"activation_lanes":0}',
+        '{"combine_split":[]}',
+    ],
+)
+def test_invalid_megamoe_options(raw):
+    with pytest.raises(ValueError, match=TUNING_ENV):
+        parse_overrides(raw)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

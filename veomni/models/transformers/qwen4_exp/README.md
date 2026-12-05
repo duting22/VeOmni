@@ -145,6 +145,10 @@ their matching CANN operators.
 | `cann_ops_transformer` | `1.0.0` | QSA LightningIndexerV2 |
 | `cann_ops_transformer_qhc_trial` | `1.0.0` | QHC TextGatedResidual (`qhc_implementation=ascendc`), with its custom OPP |
 
+The optional MegaMoE setting `activation_lanes` requires HyperMulticore
+build `1065f23ed66929b45baa8c2de3168cd825862b35`. VeOmni checks
+`build_commit` in the wheel's `build_info.json` when this setting is enabled.
+
 ## Compact QSA indexing on Ascend
 
 Set `--model.ops_implementation.qsa_indexer_implementation=ascendc` to use

@@ -14,39 +14,52 @@
 
 """HyperMulticore routed SwiGLU experts on Ascend."""
 
+import os
+from dataclasses import asdict
 from weakref import WeakKeyDictionary
 
 import torch
 from torch import Tensor
 
 from .....distributed.parallel_state import get_parallel_state
+from .....utils import logging
+from .megamoe_tuning import TUNING_ENV, activation_executor_class, parse_overrides
 
 
 # The training mesh owns the cache lifetime. Each EP group reuses its workspace
 # across serial layers; FSDP supplies the current layer's weights on every call.
 _executors_by_mesh = WeakKeyDictionary()
+logger = logging.get_logger(__name__)
 
 
 def _get_executor(state, device, hidden_size, intermediate_size, num_experts, top_k):
+    options = parse_overrides(os.environ.get(TUNING_ENV, "{}"))
     cache = _executors_by_mesh.setdefault(state.device_mesh, {})
-    key = (state.ep_group, device, hidden_size, intermediate_size, num_experts, top_k)
+    key = (state.ep_group, device, hidden_size, intermediate_size, num_experts, top_k, options)
     if key not in cache:
         from hyper_multicore import MegaMoeExperts
         from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
-        cache[key] = MegaMoeExperts(
+        executor_class = (
+            MegaMoeExperts if options.activation_lanes is None else activation_executor_class(options.activation_lanes)
+        )
+        executor = executor_class(
             ep_group=state.ep_group,
             hidden_size=hidden_size,
             intermediate_size=intermediate_size,
             num_experts=num_experts,
             top_k=top_k,
             tuning_options=MegaMoeTuningOptions(
-                dispatch_mode="push",
-                dispatch_split=4096,
-                combine_split=4096,
-                scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=8),
+                dispatch_mode=options.dispatch_mode,
+                dispatch_split=options.dispatch_split,
+                combine_split=options.combine_split,
+                initial_capacity_factor=options.initial_capacity_factor,
+                capacity_growth_factor=options.capacity_growth_factor,
+                scheduler=MegaMoeSchedulerOptions(queue_ready_lookahead=options.queue_ready_lookahead),
             ),
         )
+        cache[key] = executor
+        logger.info_rank0("MegaMoE effective tuning: %s", asdict(options))
     return cache[key]
 
 

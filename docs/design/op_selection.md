@@ -657,10 +657,27 @@ of the model checkpoint: save the preset with your run configuration and apply
 it again on resume. The effective options are logged when an executor is created.
 Unset the variable, or use `{}`, to retain this branch's existing defaults.
 
+If profiling identifies substantial scheduling and completion-accounting
+overhead from empty SwiGLU tasks, try persistent activation tasks:
+
 ```bash
-export VEOMNI_MEGAMOE_TUNING='{"dispatch_mode":"pull","dispatch_split":16384,"combine_split":16384,"queue_ready_lookahead":8,"activation_lanes":32}'
+export VEOMNI_MEGAMOE_TUNING='{"activation_lanes":32}'
 # Run the existing distributed training launcher, unchanged.
 ```
+
+The native activation plan reserves tasks against a token-capacity bound.
+Tasks with no actual rows still incur descriptor processing and completion
+accounting. In the forward graph, GMM2 waits for the expert's activation
+completion event, so these tasks can delay GMM2 and leave Cube workers idle
+when no other work is ready. Persistent tasks loop over the actual rows with
+fewer descriptors and completion credits. They preserve the mathematical work
+and do not change GMM task partitioning. The override also applies to SwiGLUGrad
+in backward.
+
+Start with 32 lanes when investigating this bottleneck, then measure the full
+training step. It is a candidate, not a universal optimum or a new default.
+This example retains push dispatch, 4096-row dispatch/combine splits and
+lookahead 8. The public parameters below remain available as advanced overrides.
 
 | JSON key | VeOmni default | Meaning |
 | --- | --- | --- |
@@ -676,8 +693,8 @@ Unspecified keys retain the defaults above; unknown keys and malformed JSON
 raise an error. Public option validation remains with HyperMulticore. Upstream's
 own split default is 128; VeOmni already overrides it to 4096. A split of 16384
 is a communication tile size, **not** a required sequence length or input padding.
-Larger tiles reduce task count but can reduce communication overlap, so the best
-choice depends on EP size, routing and inter-node transport.
+Larger tiles can reduce planned task count without increasing the actual
+payload size. The best choice depends on EP size, routing and transport.
 
 `activation_lanes` uses a private adapter validated for Ascend A5 BF16 and
 HyperMulticore build `1065f23ed66929b45baa8c2de3168cd825862b35`. Other builds or
@@ -685,31 +702,46 @@ architectures reject this option; omit it to use public tuning alone. It retains
 128-row activation tiles. Each persistent lane loops through the actual expert
 rows in strides of `activation_lanes`; 32 lanes do not cap an expert at 4096 rows
 and do not drop tokens. It changes activation task count and dependency credits,
-not the global dense/compact lowering policy. The adapter scopes graph-factory
-overrides to synchronous plan construction and restores them afterwards. It also
-covers new token buckets, capacity growth and backward plans. Installed package
-files are never modified.
+not the global dense/compact lowering policy. Fewer lanes reduce scheduling
+overhead but provide fewer independent tasks; more lanes can increase overhead
+and introduce empty tasks. The lane loops use actual runtime row counts and do
+not require balanced routing, but routing skew can change the performance tradeoff.
 
-Use the checked-in presets on **each of the four nodes**:
+The adapter temporarily replaces module-level graph factories during VeOmni's
+serialized plan construction and restores them afterwards, including on failure.
+This is a private integration, not an instance-local upstream hook. It covers
+new token buckets, capacity growth and backward plans. Installed package files
+are never modified.
+
+Alternatively, from the repository root, source the same preset on **every node**
+before launching:
 
 ```bash
-source configs/megamoe/ep32_presets.sh pull16k_lanes32
-# Then invoke your existing four-node / 32-device launcher.
+source configs/megamoe/presets.sh baseline_lanes32
+# Then invoke your existing distributed launcher.
 ```
+
+Presets do not select or change EP size. For the activation bottleneck described
+above, compare these two presets first:
 
 | Preset | Dispatch | Dispatch/combine rows | Activation lanes | Purpose |
 | --- | --- | --- | --- | --- |
 | `baseline` | push | 4096 / 4096 | upstream | Existing branch behavior |
 | `baseline_lanes32` | push | 4096 / 4096 | 32 | Change only activation planning from baseline |
+
+Additional presets isolate lane-count changes or explore communication settings:
+
+| Preset | Dispatch | Dispatch/combine rows | Activation lanes | Purpose |
+| --- | --- | --- | --- | --- |
+| `baseline_lanes16` | push | 4096 / 4096 | 16 | Compare fewer lanes with `baseline_lanes32` |
+| `baseline_lanes64` | push | 4096 / 4096 | 64 | Compare more lanes with `baseline_lanes32` |
 | `pull4k` | pull | 4096 / 4096 | upstream | Isolate the dispatch mode change |
 | `pull16k` | pull | 16384 / 16384 | upstream | Public tuning candidate |
 | `pull16k_lanes32` | pull | 16384 / 16384 | 32 | Compare activation planning with `pull16k` |
-| `pull16k_lanes16` | pull | 16384 / 16384 | 16 | Check the lower lane count on EP32 |
-| `pull16k_lanes64` | pull | 16384 / 16384 | 64 | Check the higher lane count on EP32 |
+| `pull16k_lanes16` | pull | 16384 / 16384 | 16 | Compare fewer lanes with `pull16k_lanes32` |
+| `pull16k_lanes64` | pull | 16384 / 16384 | 64 | Compare more lanes with `pull16k_lanes32` |
 
-All presets use lookahead 8. These are EP32 candidates, not a proven EP32 optimum.
-Start with baseline, baseline_lanes32, pull16k and pull16k_lanes32, then compare 16/64 lanes if the
-activation override helps. Hold EP size, model, tokens per rank, microbatching,
+All presets use lookahead 8. When comparing presets, hold EP size, model, tokens per rank, microbatching,
 FSDP, PLE, transport and checkpointing constant. Warm up before measuring several
 steady-state steps, and compare total step time plus forward/recompute/backward
 MoE time and loss/gradient consistency. Do not choose solely by forward time or
@@ -752,6 +784,7 @@ CANN and `torch_npu` stack to enable the fused activation.
 | Env var | Default | Scope | Notes |
 |---------|---------|-------|-------|
 | `MODELING_BACKEND` | `"veomni"` | Global | `"veomni"` or `"hf"` — controls whether VeOmni ops patches are applied |
+| `VEOMNI_MEGAMOE_TUNING` | `"{}"` | `megamoe_npu` | Optional JSON tuning overrides; see [Optional MegaMoE tuning on Ascend](#optional-megamoe-tuning-on-ascend) |
 
 Op selection is otherwise driven by `OpsImplementationConfig` fields.
 The `VEOMNI_USE_LIGER_KERNEL` and `USE_GROUP_GEMM` environment variables

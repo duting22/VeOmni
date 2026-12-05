@@ -99,8 +99,9 @@ def activation_executor_class(lanes: int):
 
             return build_node
 
-        # VeOmni builds plans synchronously. Restore the factories even if plan
-        # construction fails; ordinary executors retain upstream scheduling.
+        # Temporarily replace module-level factories during VeOmni's serialized
+        # plan construction. Restore them even if construction fails; the
+        # replacement itself is not an instance-local upstream hook.
         forward_graph.build_activation_node = override(original_forward)
         backward_graph.build_activation_node = override(original_backward)
         try:

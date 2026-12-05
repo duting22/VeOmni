@@ -14,7 +14,6 @@
 
 """HyperMulticore routed SwiGLU experts on Ascend."""
 
-import os
 from dataclasses import asdict
 from weakref import WeakKeyDictionary
 
@@ -23,6 +22,7 @@ from torch import Tensor
 
 from .....distributed.parallel_state import get_parallel_state
 from .....utils import logging
+from .....utils.env import get_env
 from .megamoe_tuning import TUNING_ENV, activation_executor_class, parse_overrides
 
 
@@ -33,7 +33,7 @@ logger = logging.get_logger(__name__)
 
 
 def _get_executor(state, device, hidden_size, intermediate_size, num_experts, top_k):
-    options = parse_overrides(os.environ.get(TUNING_ENV, "{}"))
+    options = parse_overrides(get_env(TUNING_ENV))
     cache = _executors_by_mesh.setdefault(state.device_mesh, {})
     key = (state.ep_group, device, hidden_size, intermediate_size, num_experts, top_k, options)
     if key not in cache:

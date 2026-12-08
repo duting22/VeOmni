@@ -59,6 +59,11 @@ when the selected implementation runs.
 | `mhc` | `pre`, `post`, `head` | `eager`, `tilelang`, `cann` (`head` / `cann` is the eager math) |
 | `qsa_attention` | `standard` | `eager`, `tilelang` (NVIDIA CUDA), `torch_npu` (Ascend NPU) |
 
+The NPU `rms_norm_gated/standard/triton` implementation fuses RMSNorm and a
+SiLU/sigmoid gate, including input, gate, and norm-weight gradients.
+Select it with `model.ops_implementation.rms_norm_gated_implementation: triton`.
+It requires Triton-Ascend. Its intermediate rounding differs from `torch_npu`.
+
 Qwen4-Exp preserves grouped Q/K heads for the `flash_qla` and `fla_npu`
 chunk GDN backends. AscendC accepts integer V-to-Q/K head ratios from 1 to 4
 with `g` and `beta` in V-head space, avoiding Q/K expansion and redundant

@@ -85,6 +85,20 @@ def test_grouped_offset_norm():
     _compare(reference, lambda x, w: op(x, w, eps=1e-6, group_size=2560), (x, _bf16(10240)))
 
 
+@pytest.mark.parametrize("activation", ["sigmoid", "silu"])
+def test_gdn_gated_norm(activation):
+    pytest.importorskip("triton")
+    op = resolve_op("rms_norm_gated", "standard", "triton").wrapper
+
+    def reference(x, gate, weight):
+        norm = x.float() * torch.rsqrt(x.float().square().mean(-1, keepdim=True) + 1e-6)
+        scaled = (norm * weight.float()).to(x.dtype)
+        act = torch.sigmoid if activation == "sigmoid" else F.silu
+        return (scaled.float() * act(gate.float())).to(x.dtype)
+
+    _compare(reference, lambda *xs: op(*xs, activation=activation), (_bf16(513, 128), _bf16(513, 128), _bf16(128)))
+
+
 @pytest.mark.parametrize("activation", [None, "silu"])
 def test_gdn_packed_causal_convolution(activation):
     pytest.importorskip("fla_npu.ops.ascendc")

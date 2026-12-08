@@ -15,12 +15,14 @@
 """Check routing, per-group executor settings and expert gradients on Ascend."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
+from torch import nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.ops.kernels.moe_experts.standard import megamoe
+from veomni.ops.kernels.moe_experts.standard import megamoe, megamoe_shared
 from veomni.ops.kernels.moe_experts.standard.megamoe_tuning import TUNING_ENV, parse_overrides
 
 
@@ -69,3 +71,20 @@ def test_megamoe_rejects_incompatible_expert_inputs(monkeypatch, ep, merged, dty
             num_experts=4,
             swiglu_limit=limit,
         )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_shared_expert_without_route_readback_runs_once(monkeypatch):
+    monkeypatch.setattr(megamoe_shared, "get_parallel_state", lambda: SimpleNamespace(ep_size=2))
+    block = SimpleNamespace(
+        gate=SimpleNamespace(num_experts=8),
+        shared_expert=nn.Linear(4, 4),
+        shared_expert_gate=nn.Linear(4, 1),
+        experts=lambda x, ids, weights: x * 2,
+    )
+    x = torch.randn(3, 4, requires_grad=True)
+    with patch.object(block.shared_expert, "forward", wraps=block.shared_expert.forward) as shared:
+        routed, extra = megamoe_shared.overlap_shared_expert(block, x, None, None)
+        shared.assert_called_once_with(x)
+    torch.testing.assert_close(routed, x * 2)
+    torch.testing.assert_close(extra, block.shared_expert(x) * block.shared_expert_gate(x).sigmoid())

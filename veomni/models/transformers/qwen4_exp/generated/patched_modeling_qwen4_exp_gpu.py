@@ -156,6 +156,7 @@ from veomni.models.utils.moe_utils import merged_experts_act_fn_forward
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.gated_delta_rule import GROUPED_VALUE_HEAD_IMPLS
 from veomni.ops.kernels.gated_delta_rule.packed_metadata import PackedGDNMetadata
+from veomni.ops.kernels.moe_experts.standard.megamoe_shared import overlap_shared_expert
 from veomni.ops.kernels.swiglu_mlp import has_plain_linear_projections
 from veomni.utils import logging
 from veomni.utils.constants import IMAGE_INPUT_INDEX, VIDEO_INPUT_INDEX
@@ -1638,7 +1639,9 @@ class Qwen4ExpTextSparseMoeBlock(nn.Module):
         """Replay expert indices while preserving native top-k weighting and local expert ops."""
         batch_size, sequence_length, hidden_dim = hidden_states.shape
         hidden_states_reshaped = hidden_states.view(-1, hidden_dim)
-        shared_expert_output = self.shared_expert(hidden_states_reshaped)
+        overlap = getattr(self, "megamoe_shared_expert_overlap", False)
+        if not overlap:
+            shared_expert_output = self.shared_expert(hidden_states_reshaped)
         if round_robin_ids is None:
             router_logits, routing_weights, selected_experts = self.gate(hidden_states_reshaped)
         else:
@@ -1656,9 +1659,13 @@ class Qwen4ExpTextSparseMoeBlock(nn.Module):
                 routing_weights = routing_weights / routing_weights.sum(-1, keepdim=True)
             routing_weights = routing_weights.to(target_dtype)
         # --- Patch.1 ---
-        expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
-
-        shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
+        if overlap:
+            expert_output, shared_expert_output = overlap_shared_expert(
+                self, hidden_states_reshaped, selected_experts, routing_weights
+            )
+        else:
+            expert_output = self.experts(hidden_states_reshaped, selected_experts, routing_weights)
+            shared_expert_output = F.sigmoid(self.shared_expert_gate(hidden_states_reshaped)) * shared_expert_output
 
         expert_output = expert_output + shared_expert_output
         expert_output = expert_output.reshape(batch_size, sequence_length, hidden_dim)

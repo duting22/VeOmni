@@ -103,6 +103,15 @@ TopK probability normalization. Both `fused_npu` and `megamoe_npu` accept the
 same assignments. Enable the option on both sides of a backend accuracy comparison.
 The optional router auxiliary loss still measures the original gate logits.
 
+### MegaMoE shared expert overlap
+
+With `moe_implementation: megamoe_npu`, set `--model.megamoe_shared_expert_overlap true`
+to run the shared MLP and gate on a separate NPU stream. VeOmni starts the EP
+route summary copy to pinned host memory before submitting the shared branch.
+Routing waits for the copy, and the two streams join before their outputs are
+added. This also applies during checkpoint replay. The option defaults to false.
+Routes without a summary readback run the shared branch inline.
+
 ### FSDP vision forwards
 
 During FSDP training, each rank runs the vision tower for images and videos.

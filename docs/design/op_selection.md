@@ -30,7 +30,7 @@ If a field is not in this table, it is not an op-selection knob.
 | SwiGLU MLP | `swiglu_mlp_implementation` | `eager`, `liger_kernel` | `"liger_kernel"` (GPU, MLU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Rotary embedding | `rotary_pos_emb_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3, DeepSeek-V4, Wan) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Vision-layout full rotary embedding | `rotary_pos_emb_vision_implementation` | `eager`, `torch_npu` | `"eager"` | Same `rope/full` op with an independent model-side implementation choice |
-| Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
+| Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu`, `triton` (NPU) | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla` (SM90), `triton`, `fla_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` (GPU) | `"triton"` (GPU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
@@ -551,7 +551,7 @@ model:
 
 | Field | GPU values | NPU value | Eager limitation |
 |---|---|---|---|
-| `rms_norm_gated_implementation` | `fla` | `fla`, `torch_npu` | HuggingFace reference implementation |
+| `rms_norm_gated_implementation` | `fla` | `fla`, `torch_npu`, `triton` | HuggingFace reference implementation |
 | `causal_conv1d_implementation` | `fla` | `fla`, `triton` | No `cu_seqlens` path |
 | `chunk_gated_delta_rule_implementation` | `fla`, `flash_qla` (NVIDIA SM90-SM100) | `fla`, `triton`, `fla_npu` | No `cu_seqlens` path |
 
@@ -952,7 +952,13 @@ Key characteristics of this upstream pattern:
 
 VeOmni does not follow that hard-coded check. Qwen3.5 constructs
 `VeomniOp("rms_norm_gated", "standard", impl)` from
-`rms_norm_gated_implementation` (`fla` / `torch_npu` / `eager`).
+`rms_norm_gated_implementation` (`fla` / `torch_npu` / `triton` / `eager`).
+The NPU `triton` backend fuses RMSNorm and gating in forward and backward.
+It supports SiLU (`silu`, `swish`, or `None`) and `sigmoid`, matching
+Qwen3.5 and Qwen4-Exp's output gates. Inputs and gate must have matching shapes
+and dtypes (FP16, BF16, or FP32), with a one-dimensional norm weight matching
+the last dimension (at most 4096). Intermediate rounding differs from
+`torch_npu`.
 
 In Transformers v5, the remaining Qwen3.5 MoE ops (RMSNorm with `+1` offset,
 partial RoPE) are left un-annotated — they always run the eager PyTorch

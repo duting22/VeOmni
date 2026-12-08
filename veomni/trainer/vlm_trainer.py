@@ -112,6 +112,10 @@ class VLMMModelArguments(ModelArguments):
             "(e.g. train.pad_to_length=true) guarantee per-expert counts differ by at most one."
         },
     )
+    megamoe_shared_expert_overlap: bool = field(
+        default=False,
+        metadata={"help": "Schedule the Qwen4-Exp shared expert on a separate NPU stream during MegaMoE routing."},
+    )
     qsa_full_attention: bool = field(
         default=False,
         metadata={
@@ -146,6 +150,14 @@ class VLMModelRuntime(VeOmniModelRuntime):
             config_kwargs=args.model_config,
         )
         self.model_config = self.model.config
+        if args.megamoe_shared_expert_overlap:
+            if (
+                self.model_config.model_type != "qwen4_exp"
+                or args.ops_implementation.moe_implementation != "megamoe_npu"
+            ):
+                raise ValueError("model.megamoe_shared_expert_overlap requires Qwen4-Exp with megamoe_npu.")
+            for layer in self.model.model.language_model.layers:
+                layer.mlp.megamoe_shared_expert_overlap = True
         if args.qsa_full_attention and self.model_config.model_type != "qwen4_exp":
             raise ValueError("model.qsa_full_attention requires the VeOmni Qwen4-Exp VLM.")
         if self.model_config.model_type == "qwen4_exp":

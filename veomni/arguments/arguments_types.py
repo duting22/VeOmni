@@ -1373,6 +1373,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
     "qhc_implementation": frozenset({"triton", "ascendc"}),
+    "qhc_residual_implementation": frozenset({"triton"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "swiglu_mlp_implementation": frozenset(),
@@ -1385,6 +1386,7 @@ _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
     "qhc_implementation": frozenset({"triton", "ascendc"}),
+    "qhc_residual_implementation": frozenset({"triton"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
     "cross_entropy_loss_implementation": frozenset({"chunk_loss_valid_only"}),
@@ -1564,6 +1566,10 @@ class OpsImplementationConfig:
             "Unsupported hardware, wrapped projections and child-module hooks raise. "
             "Independent of rms_norm_grouped_implementation; defaults to 'eager'."
         },
+    )
+    qhc_residual_implementation: Literal["eager", "triton"] = field(
+        default="eager",
+        metadata={"help": "Qwen4-Exp four-way residual writeback. Ascend 950 Triton uses eager below 32 Mi elements."},
     )
     swiglu_mlp_implementation: Optional[str] = field(
         default=None,
@@ -1820,6 +1826,7 @@ class OpsImplementationConfig:
             ("qsa_indexer_implementation", ("eager", "ascendc")),
             ("rms_norm_grouped_implementation", (None, "eager", "triton")),
             ("qhc_implementation", ("eager", "triton", "ascendc")),
+            ("qhc_residual_implementation", ("eager", "triton")),
         ):
             value = getattr(self, field_name)
             if value not in allowed:

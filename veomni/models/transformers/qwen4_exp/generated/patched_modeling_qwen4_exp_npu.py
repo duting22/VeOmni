@@ -47,6 +47,8 @@
 #      Exchange differentiable PLE dilated-convolution halos under Ulysses/CP
 #    - method_override: Qwen4ExpTextPLELayer.forward
 #      Match PLE lookup results to the mixed-precision activation dtype before communication
+#    - init_modification: Qwen4ExpTextDecoderLayer
+#      Bind four-way residual writeback
 #    - method_override: Qwen4ExpTextDecoderLayer.forward
 #      Pass packed sequence boundaries to Qwen4-Exp PLE
 #    - init_modification: Qwen4ExpTextModel
@@ -2283,11 +2285,12 @@ class Qwen4ExpTextPLELayer(nn.Module):
 
 # ======================================================================
 # [MODIFIED CLASS] Qwen4ExpTextDecoderLayer
-# Methods patched: forward
+# Methods patched: forward, __init__
 # ======================================================================
 
 
 class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
+    # [modified __init__] Bind four-way residual writeback
     def __init__(self, config: Qwen4ExpTextConfig, layer_idx: int):
         super().__init__()
         self.layer_type = config.layer_types[layer_idx]
@@ -2301,6 +2304,8 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         self.ple = Qwen4ExpTextPLELayer(config, layer_idx, ple_layer_index) if ple_layer_index is not None else None
         self.attn_hyper_connection = Qwen4ExpTextGatedResidual(config)
         self.mlp_hyper_connection = Qwen4ExpTextGatedResidual(config)
+        # Bind four-way residual writeback
+        self.veomni_qhc_residual = VeomniOp("qhc", "residual", config.ops_config.qhc_residual_implementation)
 
     # Patch: Qwen4ExpTextDecoderLayer.forward
     # 1. Thread the collator's packed boundaries into the PLE token mixers, so
@@ -2373,17 +2378,14 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
                 **kwargs,
             )
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
+        hidden_states = self.veomni_qhc_residual(hidden_states, injection_weights, hyper_input)
 
         hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
         hidden_states = (
             self.mlp(hidden_states) if round_robin_ids is None else self.mlp(hidden_states, round_robin_ids)
         )
 
-        injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-        hidden_states = hyper_input + injection.flatten(-2)
-        return hidden_states
+        return self.veomni_qhc_residual(hidden_states, injection_weights, hyper_input)
 
 
 @auto_docstring

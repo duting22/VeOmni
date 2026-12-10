@@ -228,6 +228,12 @@ Set `qhc_implementation: ascendc` to use the Ascend 950 CANN QHC backend.
 It requires the `cann_ops_transformer_qhc_trial` wheel and its custom OPP.
 The gated QHC blocks and the final mixer both use `qhc_implementation`.
 
+Use `--model.ops_implementation.qhc_residual_implementation triton` on Ascend
+950 to fuse the four-way residual writeback after attention and after the MLP.
+The default is `eager`. Triton uses contiguous BF16 or FP16 inputs and falls
+back to eager when the local residual has fewer than 33,554,432 elements.
+This selection is independent of the QHC mixer backend.
+
 ## Two-device pipeline regression
 
 Run the daily toy regression with:

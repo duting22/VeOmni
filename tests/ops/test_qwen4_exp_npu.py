@@ -14,7 +14,7 @@
 
 """Numerical contracts for the Ascend 950 Qwen4-Exp training kernels."""
 
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import pytest
 import torch
@@ -23,6 +23,7 @@ import torch.nn.functional as F
 from veomni.ops import resolve_op
 from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
 from veomni.ops.kernels.qhc import residual
+from veomni.ops.kernels.rope.full import torch_npu as vision_rope
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
@@ -111,6 +112,27 @@ def test_gdn_gated_norm(activation):
         return (scaled.float() * act(gate.float())).to(x.dtype)
 
     _compare(reference, lambda *xs: op(*xs, activation=activation), (_bf16(513, 128), _bf16(513, 128), _bf16(128)))
+
+
+@pytest.mark.parametrize("native_available", [True, False])
+def test_vision_rope_fused_backward(monkeypatch, native_available):
+    """Exercise non-aligned head width and reject a silent eager fallback."""
+    eager = resolve_op("rope", "full", "eager").wrapper
+    fused = resolve_op("rope", "full", "torch_npu").wrapper
+    phase = torch.randn(257, 36, device="npu").repeat(1, 2)
+    tables = phase.cos().bfloat16(), phase.sin().bfloat16()
+    native = None
+    if native_available:
+        pytest.importorskip("cann_ops_transformer")
+        grad_op = vision_rope._vision_grad_op(phase.device)
+        assert grad_op is not None
+        native = Mock(wraps=grad_op)
+    monkeypatch.setattr(vision_rope, "_vision_grad_op", lambda device: native)
+    _compare(
+        lambda q, k: eager(q, k, *tables), lambda q, k: fused(q, k, *tables), (_bf16(257, 16, 72), _bf16(257, 16, 72))
+    )
+    if native_available:
+        native.assert_called_once()
 
 
 @pytest.mark.parametrize("activation", [None, "silu"])

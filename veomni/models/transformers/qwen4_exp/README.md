@@ -151,7 +151,7 @@ their matching CANN operators.
 | Package | Version | Used by |
 | --- | --- | --- |
 | `hyper-multicore` | `0.1.0.dev0` | MegaMoE expert parallelism (`moe_implementation=megamoe_npu`) |
-| `cann_ops_transformer` | `1.0.0` | QSA LightningIndexerV2 |
+| `cann_ops_transformer` | `1.0.0` | QSA LightningIndexerV2 and fused vision RoPE backward |
 | `cann_ops_transformer_qhc_trial` | `1.0.0` | QHC TextGatedResidual (`qhc_implementation=ascendc`), with its custom OPP |
 
 The optional MegaMoE setting `activation_lanes` requires HyperMulticore

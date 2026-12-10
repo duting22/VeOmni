@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.ops.kernels.qhc.residual import eager as qhc_residual
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -522,6 +523,7 @@ def test_production_cached_single_segment_decoder_keeps_attention_culen():
             attn_hyper_connection=HyperConnection(),
             self_attn=Attention(),
             mlp_hyper_connection=HyperConnection(),
+            veomni_qhc_residual=qhc_residual,
             mlp=lambda hidden_states: hidden_states,
         ),
         hidden_states,

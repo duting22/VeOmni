@@ -1721,6 +1721,12 @@ def qwen4_exp_text_ple_layer_forward_patched(
     return output
 
 
+@config.modify_init("Qwen4ExpTextDecoderLayer", description="Bind four-way residual writeback")
+def qwen4_exp_text_decoder_bind_residual(original_init, self, config, layer_idx):
+    original_init(self, config, layer_idx)
+    self.veomni_qhc_residual = VeomniOp("qhc", "residual", config.ops_config.qhc_residual_implementation)
+
+
 # Patch: Qwen4ExpTextDecoderLayer.forward
 # 1. Thread the collator's packed boundaries into the PLE token mixers, so
 #    the PLE n-gram history and short convolution reset state at every packed
@@ -1796,15 +1802,12 @@ def qwen4_exp_text_decoder_layer_forward_patched(
             **kwargs,
         )
 
-    injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-    hidden_states = hyper_input + injection.flatten(-2)
+    hidden_states = self.veomni_qhc_residual(hidden_states, injection_weights, hyper_input)
 
     hidden_states, hyper_input, injection_weights = self.mlp_hyper_connection(hidden_states)
     hidden_states = self.mlp(hidden_states) if round_robin_ids is None else self.mlp(hidden_states, round_robin_ids)
 
-    injection = hidden_states.unsqueeze(-2) * injection_weights.unsqueeze(-1)
-    hidden_states = hyper_input + injection.flatten(-2)
-    return hidden_states
+    return self.veomni_qhc_residual(hidden_states, injection_weights, hyper_input)
 
 
 @config.modify_init("Qwen4ExpTextModel", description="Keep benchmark routing local to the model instance")

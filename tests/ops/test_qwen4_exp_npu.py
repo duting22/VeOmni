@@ -14,12 +14,15 @@
 
 """Numerical contracts for the Ascend 950 Qwen4-Exp training kernels."""
 
+from unittest.mock import patch
+
 import pytest
 import torch
 import torch.nn.functional as F
 
 from veomni.ops import resolve_op
 from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
+from veomni.ops.kernels.qhc import residual
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
@@ -69,6 +72,17 @@ def test_qhc_mixing(variant):
         args,
         tolerance=0.02,
     )
+
+
+@pytest.mark.parametrize("tokens,width,fused", [(3, 128, False), (4096, 2048, True)], ids=["small", "threshold"])
+def test_residual_writeback(tokens, width, fused):
+    if fused:
+        pytest.importorskip("triton")
+    args = (_bf16(tokens, width), _bf16(tokens, 4), _bf16(tokens, 4 * width))
+    reference = residual.eager
+    with patch.object(residual, "eager", wraps=reference) as fallback:
+        _compare(reference, residual.triton, args)
+        assert fallback.called == (not fused)
 
 
 def test_grouped_offset_norm():

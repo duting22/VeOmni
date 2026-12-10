@@ -20,7 +20,19 @@ are explicit opt-ins for Ascend 950.
 
 from ...registry import register_op
 from .._ascend950 import Ascend950KernelRequirement
-from . import ascendc, eager, triton
+from . import ascendc, eager, residual, triton
+
+
+register_op("qhc", "residual", "eager", wrapper=residual.eager, description="Broadcast four-way residual writeback")
+register_op(
+    "qhc",
+    "residual",
+    "triton",
+    wrapper=residual.triton,
+    description="Ascend 950 fused four-way residual writeback for large contiguous inputs",
+    requirement=Ascend950KernelRequirement(),
+    requires=("triton", "torch_npu"),
+)
 
 
 register_op(

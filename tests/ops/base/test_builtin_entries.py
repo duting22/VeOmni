@@ -58,6 +58,8 @@ _BUILTIN_ENTRIES = (
     ("qhc", "mixer", "eager", "any", _ANY, ()),
     ("qhc", "mixer", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
     ("qhc", "mixer", "ascendc", "npu", _ASCEND_950, ("cann_ops_transformer_qhc_trial", "torch_npu")),
+    ("qhc", "residual", "eager", "any", _ANY, ()),
+    ("qhc", "residual", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
     ("qsa_indexer", "standard", "ascendc", "npu", _ASCEND_950, ("cann_ops_transformer",)),
     ("rms_norm", "offset", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
     ("moe_unpermute", "standard", "eager", "any", _ANY, ()),

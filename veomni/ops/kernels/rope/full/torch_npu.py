@@ -16,10 +16,27 @@
 
 from __future__ import annotations
 
+from functools import cache
+
+import torch
 from torch import Tensor
 
 from ....registry import SavedState
+from ..._ascend950 import require_ascend950
 from . import eager as _eager
+
+
+@cache
+def _vision_grad_op(device: torch.device):
+    try:
+        require_ascend950(device)
+    except RuntimeError:
+        return None
+    try:
+        from cann_ops_transformer.ops import apply_rotary_pos_emb_grad
+    except ImportError:
+        return None
+    return apply_rotary_pos_emb_grad
 
 
 def forward(
@@ -58,5 +75,24 @@ def forward(
 def backward(
     grad_output: tuple[Tensor, Tensor], saved: SavedState
 ) -> tuple[Tensor, Tensor, Tensor | None, Tensor | None, None, None]:
-    """Reuse the eager backward for q/k and optional table gradients."""
+    """Fuse BF16 vision dQ/dK on Ascend 950 when the dual-input RoPE gradient is available."""
+    meta = saved.metadata
+    if meta.compute_in_fp32 and not meta.empty and not meta.table_gradients and not torch.is_grad_enabled():
+        grad_q, grad_k = grad_output
+        cos, sin = saved.tensors
+        tokens, _, head_dim = grad_q.shape
+        if (
+            grad_q.dtype == grad_k.dtype == torch.bfloat16
+            and grad_k.shape[0] == tokens
+            and grad_k.shape[-1] == head_dim
+            and cos.shape == sin.shape == (tokens, head_dim)
+            and head_dim <= 1024
+            and head_dim % 2 == 0
+        ):
+            grad_op = _vision_grad_op(grad_q.device)
+            if grad_op is not None:
+                dq, dk, _, _ = grad_op(
+                    grad_q, grad_k, cos.unsqueeze(1), sin.unsqueeze(1), rotary_mode="half", layout=4
+                )
+                return dq, dk, None, None, None, None
     return _eager.backward(grad_output, saved)

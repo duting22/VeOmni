@@ -187,10 +187,9 @@ GDN layers and the vision tower retain their existing paths. Indexer parameters
 remain in the state dict for checkpoint compatibility, but are not executed.
 
 This changes model behavior; loss need not match sparse QSA. Accuracy validation
-uses full causal attention as the reference. The MFU estimator follows the
-effective selection, dropping indexer FLOPs and counting full causal pairs
-within each packed sample. Compare wall time and tokens/s as well as MFU since
-the modeled work changes. Leaving the option false preserves the QSA path.
+uses full causal attention as the reference. Reported MFU and TFLOP/s use
+the same QSA FLOPs estimate in both modes, including the indexer and the
+sparse attention pairs within each packed sample.
 
 ## Optional Ascend 950 grouped RMSNorm and QHC
 

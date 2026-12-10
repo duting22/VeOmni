@@ -1230,30 +1230,22 @@ class VeomniFlopsCounter:
         linear_flops = 6 * trainable_linear_N * tokens_sum
         # Top-k indices are discrete and no indexer loss is exposed, so this
         # branch is forward-only during SFT.
-        if getattr(text_config, "qsa_full_attention", False):
-            # Full causal attention sees only the prefix within each packed
-            # sample. The bypassed indexer contributes no model FLOPs.
-            attention_score_sum = sum(seqlen * (seqlen + 1) // 2 for seqlen in batch_seqlens)
-            indexer_flops = 0
-        else:
-            linear_flops += 2 * indexer_linear_N * tokens_sum
-            attention_score_sum = self._compute_qsa_attention_score_sum(
-                batch_seqlens,
-                text_config.indexer_compress_ratio,
-                text_config.indexer_budget,
-            )
-            # The indexer scores every query against all complete compressed blocks.
-            indexer_score_sum = self._compute_compressed_attention_score_sum(
-                batch_seqlens, text_config.indexer_compress_ratio
-            )
-            indexer_flops = (
-                2
-                * indexer_score_sum
-                * text_config.indexer_head_dim
-                * text_config.indexer_n_heads
-                * num_full_attn_layers
-            )
-        qsa_attention_flops = 12 * attention_score_sum * head_dim * num_attention_heads * num_full_attn_layers
+        linear_flops += 2 * indexer_linear_N * tokens_sum
+
+        qsa_score_sum = self._compute_qsa_attention_score_sum(
+            batch_seqlens,
+            text_config.indexer_compress_ratio,
+            text_config.indexer_budget,
+        )
+        qsa_attention_flops = 12 * qsa_score_sum * head_dim * num_attention_heads * num_full_attn_layers
+
+        # The indexer scores every query against all complete compressed blocks.
+        indexer_score_sum = self._compute_compressed_attention_score_sum(
+            batch_seqlens, text_config.indexer_compress_ratio
+        )
+        indexer_flops = (
+            2 * indexer_score_sum * text_config.indexer_head_dim * text_config.indexer_n_heads * num_full_attn_layers
+        )
 
         gdn_recurrence_flops = self._compute_gdn_recurrence_flops(text_config, tokens_sum, num_linear_attn_layers)
 

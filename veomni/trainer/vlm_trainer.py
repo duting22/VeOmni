@@ -161,8 +161,7 @@ class VLMModelRuntime(VeOmniModelRuntime):
         if args.qsa_full_attention and self.model_config.model_type != "qwen4_exp":
             raise ValueError("model.qsa_full_attention requires the VeOmni Qwen4-Exp VLM.")
         if self.model_config.model_type == "qwen4_exp":
-            # Share the effective selection with attention, metadata preparation
-            # and the FLOPs estimator, including when resuming an exported config.
+            # Share the selection with attention and metadata preparation when resuming an exported config.
             self.model_config.text_config.qsa_full_attention = args.qsa_full_attention
             self.model.model.language_model.config.qsa_full_attention = args.qsa_full_attention
         if args.qsa_full_attention:

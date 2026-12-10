@@ -979,7 +979,7 @@ Extends `ModelArguments` with encoder data-balancing options.
 | encoder_data_balance_sorting_algo | `Optional[str]` | `"post_mbs_balancing_greedy_without_pad"` | Sorting algorithm for encoder data balancing. |
 | force_moe_load_balance | `bool` | `False` | Use round-robin expert IDs for Qwen4-Exp benchmarks. Each layer uses its router scores for the assigned experts. Per-expert token counts differ by at most one when all EP ranks route equal token counts. |
 | megamoe_shared_expert_overlap | `bool` | `False` | Run the Qwen4-Exp shared expert on a separate NPU stream during MegaMoE route summary readback. Requires `moe_implementation=megamoe_npu`. Routes without readback run the shared expert inline. |
-| qsa_full_attention | `bool` | `False` | Qwen4-Exp only. Replace QSA with full causal FA2 and bypass its indexer. Requires `attn_implementation=flash_attention_2`, CP/SP=1 and no KV cache. Preserves packing isolation and updates MFU's FLOPs estimate. |
+| qsa_full_attention | `bool` | `False` | Qwen4-Exp only. Replace QSA with full causal FA2 and bypass its indexer. Requires `attn_implementation=flash_attention_2`, CP/SP=1 and no KV cache. Packed samples remain isolated. MFU and TFLOP/s use the same QSA FLOPs estimate in both modes, including the indexer. |
 
 ### VLMMDataArguments
 

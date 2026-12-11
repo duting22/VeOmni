@@ -293,7 +293,7 @@ class TqdmCallback(Callback):
         self.data_loader_tqdm.close()
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
-        postfix = ", ".join(f"{k.split('/', 1)[-1]}: {v:.2f}" for k, v in self.trainer.step_train_metrics.items())
+        postfix = ", ".join(f"{k.split('/', 1)[-1]}: {v:.8g}" for k, v in self.trainer.step_train_metrics.items())
         env_metrics = self.trainer.step_env_metrics or {}
         if "mfu" in env_metrics:
             postfix += (

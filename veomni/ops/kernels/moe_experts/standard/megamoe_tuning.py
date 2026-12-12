@@ -38,6 +38,7 @@ class MegaMoeOverrides:
     initial_capacity_factor: float | None = None
     capacity_growth_factor: float | None = None
     activation_lanes: int | None = None
+    apply_probs_before_fc2: bool = False
 
 
 @lru_cache(maxsize=16)
@@ -48,6 +49,8 @@ def parse_overrides(raw: str) -> MegaMoeOverrides:
         if not isinstance(values, dict):
             raise ValueError("expected a JSON object")
         options = MegaMoeOverrides(**values)
+        if not isinstance(options.apply_probs_before_fc2, bool):
+            raise ValueError("apply_probs_before_fc2 must be a JSON boolean")
         lanes = options.activation_lanes
         if lanes is not None and (type(lanes) is not int or lanes <= 0):
             raise ValueError("activation_lanes must be a positive integer or null")

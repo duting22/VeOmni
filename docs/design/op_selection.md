@@ -689,6 +689,25 @@ lookahead 8. The public parameters below remain available as advanced overrides.
 | `initial_capacity_factor` | `null` | Push receive-buffer initial capacity multiplier; upstream selects 1.25. Explicit values must be finite and at least 1. Pull rejects an explicit factor. |
 | `capacity_growth_factor` | `null` | Push receive-buffer growth multiplier; upstream selects 1.25. Same value constraints as the initial factor. |
 | `activation_lanes` | `null` | Experimental number of persistent SwiGLU/SwiGLUGrad tasks **per local expert**, applied to forward and backward plans. |
+| `apply_probs_before_fc2` | `false` | Set to `true` to apply router probabilities to the SwiGLU output before the down projection (FC2), avoiding a copy of the expert outputs during training. |
+
+For each token–expert pair, let `p` be the scalar router probability and `h` the
+SwiGLU output. FC2 is a linear projection without bias, so `FC2(p * h) = p * FC2(h)`
+in exact arithmetic. Moving the multiplication changes where BF16 rounding occurs,
+so outputs and gradients can differ slightly.
+
+By default, HyperMulticore copies the unweighted FC2 outputs of shape
+`[num_tokens * top_k, hidden_size]` to compute router probability gradients
+during backward. With `apply_probs_before_fc2=true`, it reorders the scalar
+probabilities by expert and skips that full tensor copy. This reduces memory
+traffic and can shorten the training step.
+
+To combine pre-FC2 weighting with pull dispatch and 32 activation lanes,
+set the full JSON object after sourcing any preset. Each export replaces the previous value.
+
+```bash
+export VEOMNI_MEGAMOE_TUNING='{"dispatch_mode":"pull","activation_lanes":32,"apply_probs_before_fc2":true}'
+```
 
 Unspecified keys retain the defaults above; unknown keys and malformed JSON
 raise an error. Public option validation remains with HyperMulticore. Upstream's

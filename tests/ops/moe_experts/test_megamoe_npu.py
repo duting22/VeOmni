@@ -14,16 +14,23 @@
 
 """Check routing, per-group executor settings and expert gradients on Ascend."""
 
+import json
+from importlib.resources import files
 from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
 import torch
+import torch.distributed as dist
 from torch import nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
-from veomni.ops.kernels.moe_experts.standard import megamoe, megamoe_shared
-from veomni.ops.kernels.moe_experts.standard.megamoe_tuning import TUNING_ENV, parse_overrides
+from tests.tools.launch_utils import torchrun
+from veomni.distributed.parallel_state import _init_parallel_state
+from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
+from veomni.ops.kernels.moe_experts.standard import eager, megamoe, megamoe_shared
+from veomni.ops.kernels.moe_experts.standard.megamoe_tuning import _ACTIVATION_BUILD, TUNING_ENV, parse_overrides
+from veomni.utils.device import IS_NPU_AVAILABLE, get_torch_device
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -34,6 +41,7 @@ from veomni.ops.kernels.moe_experts.standard.megamoe_tuning import TUNING_ENV, p
         '{"unknown":1}',
         '{"activation_lanes":true}',
         '{"activation_lanes":0}',
+        '{"apply_probs_before_fc2":"false"}',
         '{"combine_split":[]}',
     ],
 )
@@ -88,3 +96,85 @@ def test_shared_expert_without_route_readback_runs_once(monkeypatch):
         shared.assert_called_once_with(x)
     torch.testing.assert_close(routed, x * 2)
     torch.testing.assert_close(extra, block.shared_expert(x) * block.shared_expert_gate(x).sigmoid())
+
+
+def _compare_ep():
+    import hyper_multicore
+
+    rank, world_size = dist.get_rank(), dist.get_world_size()
+    device = torch.device("npu", rank)
+    _init_parallel_state(
+        dp_size=world_size, dp_shard_size=world_size, device_type="npu", extra_parallel_sizes=(world_size,)
+    )
+    # All ranks evaluate the same unsharded reference. Expert gradients must
+    # include contributions from every source, unlike local input gradients.
+    tokens, experts, hidden, width = 256, 8, 2560, 640
+    dtype = torch.bfloat16
+    torch.manual_seed(51)
+
+    def sample(*shape):
+        t = torch.randn(*shape, dtype=dtype, device=device)
+        dist.broadcast(t, 0)
+        return t
+
+    x = sample(tokens, hidden).requires_grad_()
+    w1 = (sample(experts, 2 * width, hidden) / hidden**0.5).requires_grad_()
+    w2 = (sample(experts, hidden, width) / width**0.5).requires_grad_()
+    rows = torch.arange(tokens, device=device)
+    ids = torch.stack((rows % 4, 4 + (rows + 1) % 4), dim=1)
+    probs = sample(tokens, 2).float().softmax(-1).to(dtype).requires_grad_()
+    dy = sample(tokens, hidden)
+    unused = x.new_empty(0)
+    out = eager.wrapper(x, probs, ids, unused, unused, w2, w1, num_experts=experts)
+    grads = torch.autograd.grad(out, (x, probs, w1, w2), dy)
+
+    def local(t):
+        return t.chunk(world_size)[rank].detach().contiguous()
+
+    local_inputs = tuple(local(t).requires_grad_() for t in (x, probs, w1, w2))
+    inputs, p, gate_up, down = local_inputs
+
+    def experts_fn(h, selection, weights):
+        return megamoe.wrapper(h, weights, selection, unused, unused, down, gate_up, num_experts=experts)
+
+    block = SimpleNamespace(
+        gate=SimpleNamespace(num_experts=experts),
+        experts=experts_fn,
+        shared_expert=nn.Linear(hidden, hidden, bias=False, device=device, dtype=dtype),
+        shared_expert_gate=nn.Linear(hidden, 1, bias=False, device=device, dtype=dtype),
+    )
+    pull = {"dispatch_mode": "pull", "apply_probs_before_fc2": True}
+    build = files(hyper_multicore).joinpath("build_info.json")
+    if build.is_file() and json.loads(build.read_text()).get("build_commit") == _ACTIVATION_BUILD:
+        pull["activation_lanes"] = 32
+    for tuning in ("{}", json.dumps(pull)):
+        with (
+            patch.dict("os.environ", {TUNING_ENV: tuning}),
+            patch.object(megamoe_shared, "_shared_stream", wraps=megamoe_shared._shared_stream) as stream,
+        ):
+            routed, shared = megamoe_shared.overlap_shared_expert(block, inputs, local(ids), p)
+            stream.assert_called_once_with(device)
+        assert shared.requires_grad
+        actual = torch.autograd.grad(routed, local_inputs, local(dy))
+        expected_shared = block.shared_expert(inputs) * block.shared_expert_gate(inputs).sigmoid()
+        torch.testing.assert_close(shared, expected_shared)
+        shared_params = (inputs, block.shared_expert.weight, block.shared_expert_gate.weight)
+        torch.testing.assert_close(
+            torch.autograd.grad(shared, shared_params, local(dy)),
+            torch.autograd.grad(expected_shared, shared_params, local(dy)),
+        )
+        for name, value, ref in zip(
+            ("output", "dx", "dp", "dw1", "dw2"), (routed, *actual), (out, *grads), strict=True
+        ):
+            target = local(ref).float()
+            error = (value.float() - target).norm() / target.norm()
+            assert error < 0.02, f"{name} relative L2: {error}"
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Requires two Ascend 950 devices")
+def test_megamoe_ep_matches_unsharded_experts():
+    if get_torch_device().device_count() < 2 or not Ascend950KernelRequirement().matches():
+        pytest.skip("Requires two Ascend 950 devices")
+    pytest.importorskip("hyper_multicore")
+    torchrun(_compare_ep, 2)

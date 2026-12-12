@@ -37,7 +37,7 @@ def _get_executor(state, device, hidden_size, intermediate_size, num_experts, to
     cache = _executors_by_mesh.setdefault(state.device_mesh, {})
     key = (state.ep_group, device, hidden_size, intermediate_size, num_experts, top_k, options)
     if key not in cache:
-        from hyper_multicore import MegaMoeExperts
+        from hyper_multicore import MegaMoeExperts, MegaMoeNumericsOptions
         from hyper_multicore.experimental import MegaMoeSchedulerOptions, MegaMoeTuningOptions
 
         executor_class = (
@@ -49,6 +49,7 @@ def _get_executor(state, device, hidden_size, intermediate_size, num_experts, to
             intermediate_size=intermediate_size,
             num_experts=num_experts,
             top_k=top_k,
+            numerics_options=MegaMoeNumericsOptions(apply_probs_before_fc2=options.apply_probs_before_fc2),
             tuning_options=MegaMoeTuningOptions(
                 dispatch_mode=options.dispatch_mode,
                 dispatch_split=options.dispatch_split,
@@ -76,7 +77,7 @@ def wrapper(
     swiglu_limit: float | None = None,
     assume_distinct_experts: bool = False,
 ) -> Tensor:
-    """Dispatch to the EP group and apply router weights after the expert down projection."""
+    """Dispatch to the EP group and let MegaMoE apply the router weights."""
     state = get_parallel_state()
     if not state.ep_enabled:
         raise ValueError("megamoe_npu requires expert parallelism (ep_size > 1).")

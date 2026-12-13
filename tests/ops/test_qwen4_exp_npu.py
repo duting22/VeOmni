@@ -156,6 +156,26 @@ def test_gdn_packed_causal_convolution(activation):
     )
 
 
+def test_gdn_pack_norm_and_unpack_tail():
+    pytest.importorskip("triton")
+    op = resolve_op("gdn_pack_norm", "standard", "triton").wrapper
+
+    def reference(x):
+        q, k, v = (part.unflatten(-1, (-1, 128)) for part in x.split([2048, 2048, 6144], -1))
+
+        def normalize(z):
+            return (z.float() * torch.rsqrt(z.float().square().sum(-1, keepdim=True) + 1e-6)).to(z.dtype)
+
+        return normalize(q), normalize(k), v
+
+    def packed(x):
+        result = op(x, key_heads=16, value_heads=48)
+        assert all(part.transpose(1, 2).is_contiguous() for part in result)
+        return result
+
+    _compare(reference, packed, (_bf16(2, 129, 10240),))
+
+
 def test_gdn_grouped_heads_match_explicit_repetition():
     pytest.importorskip("fla_npu.ops.ascendc")
     op = resolve_op("chunk_gated_delta_rule", "standard", "fla_npu").wrapper

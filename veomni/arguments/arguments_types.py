@@ -1649,6 +1649,13 @@ class OpsImplementationConfig:
         default=False,
         metadata={"help": "Reuse packed sequence layouts across Qwen4-Exp GDN layers and recomputation on NPU."},
     )
+    fuse_gdn_pack_norm: bool = field(
+        default=False,
+        metadata={
+            "help": "Fuse QKV packing and Q/K L2Norm in both directions for Qwen4-Exp GDN "
+            "on Ascend 950. Requires chunk_gated_delta_rule_implementation=fla_npu."
+        },
+    )
     qsa_indexer_implementation: Literal["eager", "ascendc"] = field(
         default="eager",
         metadata={"help": "Qwen4-Exp compressed block selection: 'eager' or Ascend 950 'ascendc' (SP size 1)."},
@@ -1829,6 +1836,8 @@ class OpsImplementationConfig:
         compatibility are validated by instance-local ``VeomniOp``
         resolution — not duplicated here.
         """
+        if self.fuse_gdn_pack_norm and self.chunk_gated_delta_rule_implementation != "fla_npu":
+            raise ValueError("fuse_gdn_pack_norm requires chunk_gated_delta_rule_implementation='fla_npu'.")
         for field_name, allowed in (
             ("ple_lookup_implementation", ("distributed", "node_shared_host")),
             ("qsa_indexer_implementation", ("eager", "ascendc")),

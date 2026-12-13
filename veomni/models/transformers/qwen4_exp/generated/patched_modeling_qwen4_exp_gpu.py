@@ -772,6 +772,11 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             config.ops_config.chunk_gated_delta_rule_implementation,
         )
         self.gdn_grouped_qk = config.ops_config.gdn_grouped_qk
+        self.veomni_gdn_pack_norm = None
+        if config.ops_config.fuse_gdn_pack_norm:
+            if self.head_k_dim != 128 or self.head_v_dim != 128:
+                raise ValueError("fuse_gdn_pack_norm requires Q/K/V head dimensions of 128.")
+            self.veomni_gdn_pack_norm = VeomniOp("gdn_pack_norm", "standard", "triton")
         # --- Patch.1 ---
 
     @force_accelerate_hooks("conv1d")
@@ -970,10 +975,16 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 if cache_params is not None:
                     mixed_qkv = mixed_qkv[:, -seq_len:]
 
-        query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
-        query = query.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-        key = key.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
-        value = value.reshape(batch_size, -1, local_num_v_heads, self.head_v_dim).contiguous()
+        packed_norm = self.veomni_gdn_pack_norm is not None and cache_params is None
+        if packed_norm:
+            query, key, value = self.veomni_gdn_pack_norm(
+                mixed_qkv, key_heads=local_num_k_heads, value_heads=local_num_v_heads
+            )
+        else:
+            query, key, value = torch.split(mixed_qkv, [local_key_dim, local_key_dim, local_value_dim], dim=-1)
+            query = query.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
+            key = key.reshape(batch_size, -1, local_num_k_heads, self.head_k_dim).contiguous()
+            value = value.reshape(batch_size, -1, local_num_v_heads, self.head_v_dim).contiguous()
         beta = b.sigmoid()
 
         if sp_enabled:
@@ -1002,7 +1013,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 None,
                 cu_seq_lens_q,
                 output_final_state=False,
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=not packed_norm,
                 **chunk_kwargs,
             )
         elif packed_seq_lens is not None:
@@ -1053,7 +1064,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 recurrent_state,
                 kwargs.pop("cu_seq_lens_q", None),
                 output_final_state=cache_params is not None,
-                use_qk_l2norm_in_kernel=True,
+                use_qk_l2norm_in_kernel=not packed_norm,
             )
 
         if cache_params is not None:

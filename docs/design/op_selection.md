@@ -28,7 +28,7 @@ If a field is not in this table, it is not an op-selection knob.
 | Cross-entropy loss | `cross_entropy_loss_implementation` | `eager`, `liger_kernel`, `chunk_loss`, `chunk_loss_valid_only` (NPU) | `"liger_kernel"` (GPU, MLU), `"chunk_loss"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | RMSNorm | `rms_norm_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Qwen4-Exp grouped RMSNorm | `rms_norm_grouped_implementation` | `null`, `eager`, `triton` (Ascend 950/A5, BF16) | `null` (inherit `rms_norm_implementation`) | Grouped norm `__init__` via the `rms_norm/offset` handle |
-| Qwen4-Exp Hyper-Connection (QHC) | `qhc_implementation` | `eager`, `triton`, `ascendc` (fused backends on Ascend 950/A5, BF16) | `"eager"` | Selects the backend for gated QHC blocks and the final mixer |
+| Qwen4-Exp Hyper-Connection (QHC) | `qhc_implementation` | `eager`, `ascendc` (Ascend 950/A5, BF16) | `"eager"` | Selects the backend for gated QHC blocks and the final mixer |
 | SwiGLU MLP | `swiglu_mlp_implementation` | `eager`, `liger_kernel` | `"liger_kernel"` (GPU, MLU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Rotary embedding | `rotary_pos_emb_implementation` | `eager`, `liger_kernel`, `torch_npu`, `triton` (per-model; DeepSeek-V3, DeepSeek-V4, Wan) | `"liger_kernel"` (GPU, MLU), `"torch_npu"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | Vision-layout full rotary embedding | `rotary_pos_emb_vision_implementation` | `eager`, `torch_npu` | `"eager"` | On Ascend 950, `torch_npu` uses the fused BF16 Q/K backward for fixed position tables when `cann_ops_transformer.ops.apply_rotary_pos_emb_grad` is available. |
@@ -457,36 +457,28 @@ RMSNorm in QHC and PLE. `null` preserves inheritance from
 `triton` explicitly selects the Ascend 950/A5 BF16 kernel. Ordinary RMSNorm
 continues to use `rms_norm_implementation`.
 
-`qhc_implementation: triton` selects QHC pre-mixing and injection-weight
-computation, including its grouped norm. That fused QHC path consumes the norm
-weights directly and does not execute the standalone grouped norm a second time;
-the grouped selection still controls PLE and the eager QHC path. Matrix
-multiplications use native GEMMs; Triton implements normalization and elementwise
-forward/backward work. The fusion preserves existing parameters and checkpoint
-keys. MTP support and vision-tower training behavior are unchanged.
+`qhc_implementation: ascendc` selects CANN TextGatedResidual for the gated
+QHC blocks and the final mixer. It reads the norm weights directly and fuses
+grouped normalization, projections, mixing and optional injection weights.
+The standalone grouped RMSNorm selection still applies to PLE and eager QHC.
+The fusion preserves existing parameters and checkpoint keys.
 
 Fused QHC requires plain bias-free `nn.Linear` projections with materialized
 local weights. Adapters, wrapped projections, hooks on the participating norm
 or projection children, and separately FSDP-sharded children are rejected because
 their module calls would be bypassed. Decoder-layer FSDP wrapping remains the
-supported boundary; use `qhc_implementation: eager` when child-module semantics
+supported boundary. Use `qhc_implementation: eager` when child-module semantics
 are required.
 
-Both `triton` choices require Triton-Ascend, BF16 inputs, and Ascend 950/A5
-(arch35, reported as `Ascend950` or `Ascend910_95`). Non-950 NPUs and other
-devices are rejected. If a dependency is missing or compilation fails,
-VeOmni raises an error without falling back to eager.
+Both optimized paths require BF16 inputs on Ascend 950/A5 (arch35, reported
+as `Ascend950` or `Ascend910_95`). QHC requires `cann_ops_transformer_qhc_trial`
+and its custom OPP. The standalone Triton grouped RMSNorm requires Triton-Ascend.
+Unsupported hardware or missing dependencies raise an error.
 
-The Ascend 950 launch planner uses the core count and unified buffer (UB) size
+The grouped RMSNorm launch planner uses the core count and unified buffer (UB) size
 reported by Triton-Ascend. If a value is missing or nonpositive, the planner
 uses the corresponding scheduling default of 40 cores or 192 KiB of UB.
 Driver query failures and tiles that exceed the UB budget raise errors.
-
-QHC retains the eager graph's BF16 sigmoid outputs, products and intermediate
-gradients within its fused postprocessing. Scaled SiLU uses the same native
-backward as `F.silu`, including the BF16 result before the group-size division.
-When both outputs are used, norm-input gradients accumulate the direct mixing
-and injection branches before adding the down-projection branch, as in eager.
 
 #### `rotary_pos_emb_implementation`
 

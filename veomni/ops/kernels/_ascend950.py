@@ -85,7 +85,6 @@ def launch_plan(
     device: torch.device,
     *,
     backward: bool,
-    post: bool = False,
 ) -> tuple[int, int, int, bool]:
     """Cache bounded row tiles using the selected 950 device's vector cores and UB.
 
@@ -112,11 +111,11 @@ def launch_plan(
     cores = value(("num_vectorcore", "num_aivectorcore", "num_aicore", "num_cube_core"), 40)
     ub_size = value(("ubsize", "ub_size", "UB_SIZE"), 192 * 1024)
     block_cols = triton.next_power_of_2(width)
-    multiplier = 16 if backward or post else 7
+    multiplier = 16 if backward else 7
     rows_by_ub = (ub_size - 6144) // (block_cols * element_size * multiplier)
     if rows_by_ub < 1:
         raise ValueError(f"group width {width} exceeds the Ascend 950 Triton kernel's supported UB layout")
-    max_rows = 8 if backward or post else 16
+    max_rows = 8 if backward else 16
     rows = min(rows_by_ub, max_rows, triton.next_power_of_2(max(num_rows, 1)))
     block_rows = 1 << (rows.bit_length() - 1)
     nprog = max(1, min(triton.cdiv(num_rows, block_rows), cores))

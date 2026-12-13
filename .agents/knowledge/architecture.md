@@ -225,14 +225,13 @@ Modeling passes `config.ops_config.<field>` directly to `VeomniOp`. The attentio
 `veomni_sdpa`. On NPU, unweighted RMSNorm supports only `eager`; explicit
 `torch_npu`/`npu` is rejected rather than remapped across variants.
 
-Qwen4-Exp has two independent selections: `rms_norm_grouped_implementation`
-defaults to `None` and inherits ordinary `rms_norm_implementation` for grouped
-QHC/PLE offset norms; `qhc_implementation` defaults to `eager`. Explicit `triton`
-selects Ascend 950/A5 BF16 kernels only. QHC includes its grouped norm, uses native
-GEMMs with Triton normalization/elementwise work, and bypasses child module calls,
-so plain bias-free projections without child hooks or separate child FSDP are
-required. Ordinary norms, MTP support and vision training behavior are unchanged.
-Unsupported hardware, missing dependencies and compilation errors raise without fallback.
+Qwen4-Exp uses `rms_norm_grouped_implementation` for grouped offset norms in
+PLE and eager QHC. It inherits `rms_norm_implementation` by default and supports
+an explicit `triton` selection on Ascend 950/A5. `qhc_implementation` defaults
+to `eager`. The `ascendc` path uses CANN TextGatedResidual for BF16 mixing and
+grouped normalization. It bypasses child module calls and requires plain
+bias-free projections without child hooks or separate child FSDP.
+The four-way writeback uses `qhc_residual_implementation` independently.
 See [op selection](../../docs/design/op_selection.md#qwen4-exp-grouped-rmsnorm-and-qhc)
 for configuration and validation requirements.
 

@@ -53,10 +53,8 @@ _MLU = ("mlu", ())
 _BUILTIN_ENTRIES = (
     ("ple_lookup", "standard", "node_shared_host", "npu", _ASCEND_950, ("torch_npu",)),
     ("qhc", "gated", "eager", "any", _ANY, ()),
-    ("qhc", "gated", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
     ("qhc", "gated", "ascendc", "npu", _ASCEND_950, ("cann_ops_transformer_qhc_trial", "torch_npu")),
     ("qhc", "mixer", "eager", "any", _ANY, ()),
-    ("qhc", "mixer", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),
     ("qhc", "mixer", "ascendc", "npu", _ASCEND_950, ("cann_ops_transformer_qhc_trial", "torch_npu")),
     ("qhc", "residual", "eager", "any", _ANY, ()),
     ("qhc", "residual", "triton", "npu", _ASCEND_950, ("triton", "torch_npu")),

@@ -1385,7 +1385,7 @@ class TrainingArguments:
 _NPU_ALLOWED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
-    "qhc_implementation": frozenset({"triton", "ascendc"}),
+    "qhc_implementation": frozenset({"ascendc"}),
     "qhc_residual_implementation": frozenset({"triton"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
@@ -1398,7 +1398,7 @@ _NPU_ALLOWED: Dict[str, frozenset] = {
 _NPU_REQUIRED: Dict[str, frozenset] = {
     "rms_norm_implementation": frozenset({"torch_npu"}),
     "rms_norm_grouped_implementation": frozenset({"triton"}),
-    "qhc_implementation": frozenset({"triton", "ascendc"}),
+    "qhc_implementation": frozenset({"ascendc"}),
     "qhc_residual_implementation": frozenset({"triton"}),
     "rotary_pos_emb_implementation": frozenset({"torch_npu"}),
     "rotary_pos_emb_vision_implementation": frozenset({"torch_npu"}),
@@ -1569,15 +1569,15 @@ class OpsImplementationConfig:
             "Ordinary RMSNorm is unaffected. Requires triton-ascend."
         },
     )
-    qhc_implementation: Literal["eager", "triton", "ascendc"] = field(
+    qhc_implementation: Literal["eager", "ascendc"] = field(
         default="eager",
         metadata={
             "help": "Qwen4-Exp gated Hyper-Connection blocks and final mixer. "
-            "'eager' preserves the projection modules; 'triton' uses the Ascend 950/A5 BF16 fusion "
-            "with native GEMMs; 'ascendc' uses the CANN TextGatedResidual forward and backward "
+            "'eager' preserves the projection modules. 'ascendc' uses the CANN TextGatedResidual "
+            "forward and backward for BF16 on Ascend 950/A5 "
             "(requires the cann_ops_transformer_qhc_trial package and its custom OPP). "
             "Unsupported hardware, wrapped projections and child-module hooks raise. "
-            "Independent of rms_norm_grouped_implementation; defaults to 'eager'."
+            "Independent of rms_norm_grouped_implementation. Defaults to 'eager'."
         },
     )
     qhc_residual_implementation: Literal["eager", "triton"] = field(
@@ -1855,7 +1855,7 @@ class OpsImplementationConfig:
             ("ple_lookup_implementation", ("distributed", "node_shared_host")),
             ("qsa_indexer_implementation", ("eager", "ascendc")),
             ("rms_norm_grouped_implementation", (None, "eager", "triton")),
-            ("qhc_implementation", ("eager", "triton", "ascendc")),
+            ("qhc_implementation", ("eager", "ascendc")),
             ("qhc_residual_implementation", ("eager", "triton")),
         ):
             value = getattr(self, field_name)

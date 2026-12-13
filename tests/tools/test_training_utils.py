@@ -224,7 +224,6 @@ def test_make_eager_ops_config_covers_every_kernel_field():
         "rms_norm_grouped_implementation": None,
         "gdn_grouped_qk": False,
         "fuse_gdn_pack_norm": False,
-        "gdn_reuse_packed_metadata": False,
     }
     for field in fields(OpsImplementationConfig):
         assert getattr(selection, field.name) == defaults.get(field.name, "eager"), field.name

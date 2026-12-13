@@ -12,9 +12,9 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""Gated delta-rule kernels used by Qwen3.5 GatedDeltaNet.
+"""Gated delta-rule kernels used by Qwen3.5 and Qwen4-Exp GatedDeltaNet.
 
-Three independent families share this package. They are not a compound
+Four independent families share this package. They are not a compound
 kernel and are not ``rms_norm`` variants.
 
 ``rms_norm_gated`` is ``weight * rms_norm(x) * act(gate)``, where ``act`` is
@@ -24,6 +24,8 @@ bias is accepted.
 ``causal_conv1d`` is depthwise causal conv on ``[B, S, D]``. ``None`` or empty
 bias / ``cu_seqlens`` are unused. FLA ``seq_idx`` / ``backend`` are accepted.
 Eager has no varlen path.
+``gdn_pack_norm`` packs convolution output into head-major Q/K/V storage
+and applies Q/K L2 normalization for Qwen4-Exp on Ascend 950.
 ``chunk_gated_delta_rule`` takes FLA ``[B, T, H, D]``. ``None`` or empty
 ``initial_state`` / ``cu_seqlens`` are unused. NPU varlen tables are accepted.
 Eager has no varlen path.
@@ -36,6 +38,7 @@ from ...platform import (
     NvidiaGpuPlatform,
 )
 from ...registry import register_op
+from . import pack_norm
 from .causal_conv1d.standard import eager as conv_eager
 from .causal_conv1d.standard import fla as conv_fla
 from .causal_conv1d.standard import fla_npu as conv_fla_npu
@@ -245,4 +248,15 @@ register_op(
     requirement=NpuKernelRequirement(),
     # AscendC runs GDN; input guarding and Q/K L2Norm still use Triton-Ascend.
     requires=("fla_npu", "triton"),
+)
+
+register_op(
+    "gdn_pack_norm",
+    "standard",
+    "triton",
+    pack_norm.forward,
+    pack_norm.backward,
+    description="Ascend 950 GDN head-major QKV packing and Q/K L2 normalization",
+    requirement=NpuKernelRequirement(),
+    requires=("triton",),
 )

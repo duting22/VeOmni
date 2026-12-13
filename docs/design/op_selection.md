@@ -35,6 +35,7 @@ If a field is not in this table, it is not an op-selection knob.
 | Gated RMSNorm | `rms_norm_gated_implementation` | `eager`, `fla`, `torch_npu`, `triton` (NPU) | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | Causal Conv1D | `causal_conv1d_implementation` | `eager`, `fla`, `triton`, `fla_npu` (NPU) | `"fla"` (GPU) | Qwen3.5 and Qwen4-Exp GatedDeltaNet via an instance-local `VeomniOp` |
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla` (SM90), `triton`, `fla_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
+| GDN QKV packing and Q/K L2 normalization | `fuse_gdn_pack_norm` | `false`, `true` (Ascend 950, BF16, `fla_npu` chunk GDN) | `false` | Qwen4-Exp GatedDeltaNet initialization |
 | Grouped GDN Q/K heads | `gdn_grouped_qk` | `false`, `true` | `false` | Qwen4-Exp with `fla_npu` or `flash_qla` chunk GDN |
 | Packed GDN metadata reuse | `gdn_reuse_packed_metadata` | `false`, `true` | `false` | Qwen4-Exp packed NPU training without sequence parallelism |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` (GPU) | `"triton"` (GPU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
@@ -578,7 +579,27 @@ By default, each GDN layer prepares its own packed layouts. During packed NPU
 training without sequence parallelism, set
 `--model.ops_implementation.gdn_reuse_packed_metadata=true` to prepare
 convolution layouts for `triton` or `fla_npu` and chunk indices for `fla_npu`
-once per microbatch and reuse them during recomputation.
+once per microbatch and reuse them during recomputation. Q/K grouping and
+`fuse_gdn_pack_norm` are independent of this setting.
+
+#### Fused GDN layout conversion and Q/K normalization
+
+For Qwen4-Exp on Ascend 950, enable the following options together.
+
+```yaml
+model:
+  ops_implementation:
+    chunk_gated_delta_rule_implementation: fla_npu
+    fuse_gdn_pack_norm: true
+```
+
+`fuse_gdn_pack_norm` defaults to `false`. It requires BF16 Q/K/V with head
+dimension 128. A single Triton kernel reads the convolution output, normalizes
+Q and K in FP32, and writes Q, K and V in the head-major layout consumed by
+`fla_npu`. The backward kernel differentiates Q/K normalization and writes
+all three gradients directly into one tensor for the convolution backward
+pass. This avoids separate transposes and concatenation. Calls with a
+recurrent cache keep the original path.
 
 ---
 

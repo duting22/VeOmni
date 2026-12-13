@@ -32,6 +32,11 @@ from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
+def test_gdn_pack_norm_requires_fla_npu_recurrence():
+    with pytest.raises(ValueError, match="fuse_gdn_pack_norm.*fla_npu"):
+        make_eager_ops_config(fuse_gdn_pack_norm=True)
+
+
 @pytest.mark.parametrize("tokens,experts,k,world", [(3, 7, 2, 4), (13, 512, 10, 16)])
 def test_round_robin_is_balanced_across_ep_ranks(tokens, experts, k, world):
     model = SimpleNamespace(

@@ -252,16 +252,24 @@ def test_gdn_grouped_heads_dispatch_contract(
 
 
 @pytest.mark.parametrize("grouped_qk,expected_heads", [(False, 16), (True, 4)])
-def test_qwen4_exp_fla_npu_grouped_heads_are_opt_in(grouped_qk, expected_heads):
+@pytest.mark.parametrize("pack_norm", [False, True])
+def test_qwen4_exp_fla_npu_grouped_heads_are_opt_in(grouped_qk, expected_heads, pack_norm):
     calls = []
     layer = _build_layer("qwen4_exp", "fla_npu", calls, grouped_qk=grouped_qk)
+    if pack_norm:
+        # The packing op normalizes Q/K. The recurrence must not normalize them a second time.
+        def pack(x, *, key_heads, value_heads):
+            assert (key_heads, value_heads) == (4, 16)
+            return tuple(part.unflatten(-1, (-1, 8)) for part in x.split([32, 32, 128], -1))
+
+        layer.veomni_gdn_pack_norm = pack
     x = torch.randn(1, 6, 64, requires_grad=True)
     layer(x, cu_seq_lens_q=torch.tensor([0, 2, 6], dtype=torch.int32)).sum().backward()
     assert len(calls) == 1
     call = calls[0]
     assert call["q_shape"] == call["k_shape"] == (1, 6, expected_heads, 8)
     assert call["v_shape"] == (1, 6, 16, 8)
-    assert call["use_qk_l2norm_in_kernel"]
+    assert call["use_qk_l2norm_in_kernel"] is not pack_norm
 
 
 def test_gdn_precomputed_states_always_expand_qk_heads(

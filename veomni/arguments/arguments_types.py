@@ -797,8 +797,8 @@ class OffloadConfig:
             "help": (
                 "Enable async activation offload to CPU via stream-based D2H/H2D transfers. "
                 "More efficient than synchronous offload. Mutually exclusive with "
-                "`enable_activation`. Uses `model._no_split_modules` when "
-                "`activation_offload_modules` is empty."
+                "`enable_activation`. In the default unpack mode, an empty "
+                "`activation_offload_modules` uses `model._no_split_modules`."
             )
         },
     )
@@ -824,6 +824,17 @@ class OffloadConfig:
             )
         },
     )
+    activation_offload_prefetch: Literal["unpack", "attention_grad"] = field(
+        default="unpack",
+        metadata={
+            "help": (
+                "When to prefetch the previous offloaded checkpoint input. "
+                "'unpack' starts prefetch when the current input is unpacked. "
+                "'attention_grad' starts prefetch when the attention output gradient becomes available. "
+                "This mode requires model support and non-reentrant full-block checkpointing on the selected blocks."
+            )
+        },
+    )
 
     def __post_init__(self):
         if self.enable_activation and self.enable_async_activation:
@@ -831,6 +842,8 @@ class OffloadConfig:
                 "enable_activation and enable_async_activation are mutually exclusive; "
                 "select exactly one activation offload mode."
             )
+        if self.activation_offload_prefetch == "attention_grad" and not self.enable_async_activation:
+            raise ValueError("attention_grad prefetch requires enable_async_activation=true.")
         if not math.isfinite(self.activation_offload_host_cache_limit_gb) or (
             self.activation_offload_host_cache_limit_gb < 0
         ):

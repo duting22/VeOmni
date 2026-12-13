@@ -84,7 +84,8 @@ def test_freeze_only_qwen4_exp_ngram_tables(monkeypatch, bf16):
     monkeypatch.setattr(vlm_trainer, "get_device_type", lambda: "npu")
     monkeypatch.setattr(vlm_trainer.helper, "print_device_mem_info", lambda *_: None)
     runtime._freeze_model_module()
-    first = model.model.language_model.layers[0]
+    first, second = model.model.language_model.layers
+    assert model._get_attention_grad_targets() == {first: first.linear_attn, second: second.self_attn}
     table = first.ple.ple_embedding.ngram_embedding
     assert list(table.parameters())
     for name, param in first.ple.named_parameters():

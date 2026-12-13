@@ -112,6 +112,29 @@ Routing waits for the copy, and the two streams join before their outputs are
 added. This also applies during checkpoint replay. The option defaults to false.
 Routes without a summary readback run the shared branch inline.
 
+### Prefetch decoder inputs during attention backward
+
+To overlap the transfer of a decoder input with the next block's attention
+backward pass, enable asynchronous offload and select `attention_grad`.
+
+```bash
+--model.accelerator.offload_config.enable_async_activation=true \
+--model.accelerator.offload_config.activation_offload_prefetch=attention_grad
+```
+
+By default, `attention_grad` selects all text decoder blocks and keeps the last
+block's input on the device. To select a subset, use `activation_offload_modules`
+to match at least two text blocks. Each selected block must use non-reentrant
+full-block checkpointing.
+
+When the output gradient reaches a GDN, QSA, or full attention module, a
+separate stream restores the preceding selected block's input from CPU memory.
+If the gradient hook does not run, the block loads its input on demand.
+
+For ViT attention SAC, use `--model.basic_modules Qwen4ExpVisionBlock` to apply
+the selective recomputation policy to the vision tower. Text blocks retain
+full-block checkpointing.
+
 ### FSDP vision forwards
 
 During FSDP training, each rank runs the vision tower for images and videos.

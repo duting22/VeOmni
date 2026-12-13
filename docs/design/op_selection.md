@@ -37,7 +37,6 @@ If a field is not in this table, it is not an op-selection knob.
 | Gated delta rule | `chunk_gated_delta_rule_implementation` | `eager`, `fla`, `flash_qla` (SM90), `triton`, `fla_npu` | `"fla"` (GPU) | Qwen3.5 model `__init__` via an instance-local `VeomniOp` |
 | GDN QKV packing and Q/K L2 normalization | `fuse_gdn_pack_norm` | `false`, `true` (Ascend 950, BF16, `fla_npu` chunk GDN) | `false` | Qwen4-Exp GatedDeltaNet initialization |
 | Grouped GDN Q/K heads | `gdn_grouped_qk` | `false`, `true` | `false` | Qwen4-Exp with `fla_npu` or `flash_qla` chunk GDN |
-| Packed GDN metadata reuse | `gdn_reuse_packed_metadata` | `false`, `true` | `false` | Qwen4-Exp packed NPU training without sequence parallelism |
 | Load-balancing loss | `load_balancing_loss_implementation` | `eager`, `triton` (GPU) | `"triton"` (GPU), `"eager"` (NPU) | Model `__init__` via an instance-local `VeomniOp` |
 | MoE experts | `moe_implementation` | `eager`, `fused_triton`, `fused_quack` (SM90+), `deepgemm_fp8` (SM90/SM100), `fused_npu`, `megamoe_npu`, `fused_mlu` | `"fused_triton"` (GPU), `"fused_npu"` (NPU), `fused_mlu` (MLU) | Model `__init__` via an instance-local `VeomniOp` |
 | QAT recipe | `qat_implementation` | `none`, `fp8_blockwise` (DeepSeek-V4, SM90+) | `"none"` | Model `__init__` stores `self.qat_implementation`; patched helpers consume that bound recipe |
@@ -566,13 +565,6 @@ keeps gates in V-head space. Other model/backend combinations and recurrent
 decoding retain their existing expansion policy. The
 [Ascend GDN guide](../examples/qwen3_5.md#fla_npu--ascendc-fused-backend-chunk_gated_delta_rule-only)
 describes the library prerequisites and hardware validation.
-
-By default, each GDN layer prepares its own packed layouts. During packed NPU
-training without sequence parallelism, set
-`--model.ops_implementation.gdn_reuse_packed_metadata=true` to prepare
-convolution layouts for `triton` or `fla_npu` and chunk indices for `fla_npu`
-once per microbatch and reuse them during recomputation. Q/K grouping and
-`fuse_gdn_pack_norm` are independent of this setting.
 
 #### Fused GDN layout conversion and Q/K normalization
 

@@ -24,7 +24,7 @@ import fnmatch
 from collections import OrderedDict, deque
 from threading import Lock
 from typing import List, Optional
-from weakref import WeakValueDictionary
+from weakref import WeakValueDictionary, ref
 
 import torch
 from torch.autograd.graph import saved_tensors_hooks
@@ -667,11 +667,64 @@ def _patch_instance_call(module):
     module.__class__ = async_offload_cls
 
 
+def _register_attention_grad_prefetch(attention, manager, block_idx):
+    """Start restoring the previous input when the attention output receives its gradient."""
+
+    def on_attention_output(module, args, output):
+        # Attention modules return either the hidden states or (hidden states, weights).
+        hidden = output[0] if isinstance(output, tuple) else output
+        if not hidden.requires_grad:
+            return
+        keys = manager.getcnt.get_prefetch_keys(block_idx)
+        previous = manager.items.get(keys[-1]) if keys else None
+        if previous is None or previous.stat != "host":
+            return
+        # Bind this forward's input without extending its storage lifetime. The
+        # regular unpack hook still loads on demand if the gradient hook never runs.
+        target = ref(previous)
+
+        def prefetch(grad):
+            activation = target()
+            if activation is not None:
+                activation.launch_h2d(manager.swap_stream)
+            return grad
+
+        hidden.register_hook(prefetch)
+
+    # Each forward creates a new output tensor to attach the gradient hook to.
+    attention.register_forward_hook(on_attention_output)
+
+
+def _apply_attention_grad_offload(model, patterns, host_buffer_pool):
+    get_targets = getattr(model, "_get_attention_grad_targets", None)
+    if get_targets is None:
+        raise ValueError(f"{type(model).__name__} does not support attention_grad prefetch.")
+
+    targets = get_targets()
+    if patterns:
+        selected = {module for _, module, *_ in get_offload_modules(model, patterns)}
+        if not selected.issubset(targets):
+            raise ValueError("attention_grad only supports blocks with a model-defined attention target.")
+        targets = {block: attn for block, attn in targets.items() if block in selected}
+    if len(targets) < 2:
+        raise ValueError("attention_grad requires at least two blocks to prefetch the preceding input.")
+
+    # Keep the model's execution order even when patterns overlap or are out of order.
+    names = {module: name for name, module in model.named_modules() if module in targets}
+    blocks = [(names[block], block, idx, len(targets)) for idx, block in enumerate(targets)]
+    async_offload_modules(blocks, host_buffer_pool=host_buffer_pool, prefetch=False)
+    for _, block, idx, _ in blocks[1:]:
+        _register_attention_grad_prefetch(targets[block], block._veomni_offload_manager, idx)
+    logger.info_rank0(f"Activation prefetch on attention gradients: {len(blocks) - 1} checkpoint inputs.")
+
+
 def apply_async_activation_offload(
     model,
     activation_offload_modules: List[str],
     host_cache_limit_bytes: Optional[int] = None,
     host_buffer_pool: Optional[PinnedBufferPool] = None,
+    *,
+    attention_grad: bool = False,
 ):
     """Apply async activation offload to matched submodules.
 
@@ -679,11 +732,15 @@ def apply_async_activation_offload(
     ``saved_tensors_hooks`` wraps the ``GradientCheckpointingLayer`` checkpoint
     boundary without mutating the shared decoder class.
 
-    Compatible with both GC-enabled and GC-disabled training:
+    The default unpack mode supports both GC-enabled and GC-disabled training:
       - With GC: async offload intercepts hidden_states (via _NoopSaveInputs),
         GC handles intermediate activations via recomputation.
       - Without GC: async offload intercepts hidden_states directly,
         intermediate activations stay on GPU.
+
+    With ``attention_grad=True``, the model supplies an ordered mapping from checkpoint
+    blocks to their attention modules. Each selected block needs non-reentrant
+    full-block checkpointing.
 
     Several patterns in one call share a manager and a pool already, so
     ``host_cache_limit_bytes`` is all a single apply needs: it builds a pool of
@@ -710,6 +767,10 @@ def apply_async_activation_offload(
         if host_cache_limit_bytes is None:
             host_cache_limit_bytes = _DEFAULT_HOST_CACHE_LIMIT_BYTES
         host_buffer_pool = PinnedBufferPool(max_cached_bytes=host_cache_limit_bytes)
+
+    if attention_grad:
+        _apply_attention_grad_offload(model, activation_offload_modules, host_buffer_pool)
+        return
 
     if activation_offload_modules:
         matched_modules = get_offload_modules(model, activation_offload_modules)

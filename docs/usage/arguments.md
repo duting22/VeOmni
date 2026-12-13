@@ -646,7 +646,10 @@ recompute in full, with a warning naming the reason:
 
 - `enable_reentrant=True` — torch takes no `context_fn` under reentrant
   checkpointing.
-- Activation offload is on — the offload owns the checkpoint boundary.
+- Synchronous activation offload or asynchronous `unpack` prefetch owns the checkpoint boundary.
+
+With `attention_grad` prefetch, SAC can run on blocks outside the offload
+selection. Selecting a block that uses SAC or skips recomputation raises an error.
 
 A third case is not about SAC but about reaching the blocks at all: a model that
 drives `torch.utils.checkpoint` itself (ltx2_3) leaves no entry point to
@@ -896,8 +899,9 @@ implementations also differ. These timings measure collective latency, not model
 | --- | --- | --- | --- |
 | enable_activation | `bool` | `False` | Enable synchronous activation offload to CPU. |
 | activation_gpu_limit | `float` | `0.0` | GB of activations allowed to remain on GPU. |
-| enable_async_activation | `bool` | `False` | Enable async activation offload via stream-based D2H/H2D. Mutually exclusive with `enable_activation`. When `activation_offload_modules` is empty, targets are discovered from `model._no_split_modules`; missing or unmatched model metadata fails closed. |
-| activation_offload_modules | `List[str]` | `[]` | Optional module name patterns for async offload, overriding `_no_split_modules` auto-discovery. Supports segment-aware glob (`model.layers.*` matches direct children only) and `{*}` for sequential groups (`model.layers.{*}`). |
+| enable_async_activation | `bool` | `False` | Enable async activation offload via stream-based D2H/H2D. Mutually exclusive with `enable_activation`. |
+| activation_offload_prefetch | `str` | `"unpack"` | Prefetch the preceding input when unpacking the current input (`unpack`) or when the attention output receives its gradient (`attention_grad`). The latter requires model support and non-reentrant full-block checkpointing on the selected blocks. |
+| activation_offload_modules | `List[str]` | `[]` | Optional module name patterns for async offload. An empty list uses `model._no_split_modules` in `unpack` mode or the model's eligible blocks in `attention_grad` mode. Supports segment-aware glob (`model.layers.*` matches direct children only) and `{*}` for sequential groups (`model.layers.{*}`). |
 | activation_offload_host_cache_limit_gb | `float` | `4.0` | Idle-cache cap of **one** host-buffer pool, in GB. The trainer applies offload once with this limit, so it is the cap for that call. Each extra `apply_async_activation_offload` given only this limit gets its own pool (caps add); pass the same `host_buffer_pool` to share one cap. Bounds the idle cache only — in-flight offloads may temporarily exceed it. Set to `0` to disable reuse. |
 
 SeedOmni (`OmniTrainer`) applies async activation offload per module, from each

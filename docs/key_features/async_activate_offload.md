@@ -62,7 +62,7 @@ bash train.sh tasks/train_text.py configs/text/qwen3-moe.yaml \
 
 ```
 
-**Recommendation:** `gradient_checkpointing.enable` should be `True` when using async
+**Recommendation:** `gradient_checkpointing.enable` should be `True` when using the default `unpack` mode for async
 activation offload. The feature relies on recomputation to avoid storing intermediate
 activations on GPU. Without gradient checkpointing, hidden states are still offloaded
 but intermediate activations within each block persist on GPU, reducing the memory
@@ -134,17 +134,25 @@ integration around the outer checkpoint call is needed before combining them.
 
 ### Automatic Module Discovery
 
-Offload targets are automatically derived from `model._no_split_modules` — the same
+In `unpack` mode, offload targets are automatically derived from `model._no_split_modules` — the same
 class names used for FSDP sharding boundaries. This mirrors the FSDP enablement pattern
 where `_no_split_modules` determines sharding units automatically.
 For example, with Qwen3-MoE where `_no_split_modules = ["Qwen3MoeDecoderLayer"]`,
 all `Qwen3MoeDecoderLayer` instances are automatically identified as offload targets.
+
+In `attention_grad` mode, the model supplies the eligible blocks and their attention
+modules in forward order. Qwen4-Exp selects the text decoder, including GDN, QSA
+and full attention. A forward hook attaches a gradient hook to each attention
+output after the first selected block. That gradient starts the transfer of the
+previous selected input. Select at least two blocks, all using non-reentrant
+full-block checkpointing. Other blocks can use selective recomputation.
 
 ## Configuration Reference
 
 | Parameter | Type | Default | Description |
 | --- | --- | --- | --- |
 | `model.accelerator.offload_config.enable_async_activation` | bool | `False` | Enable async activation offload |
+| `model.accelerator.offload_config.activation_offload_prefetch` | str | `unpack` | Trigger prefetch on input unpack or on the attention output gradient (`attention_grad`). |
 | `model.accelerator.offload_config.enable_activation` | bool | `False` | Enable synchronous activation offload (legacy) |
 | `model.accelerator.offload_config.activation_gpu_limit` | float | `0.0` | GPU memory limit (GB) for synchronous offload |
 | `model.accelerator.gradient_checkpointing.enable` | bool | `True` | Recommended for lower activation memory |
@@ -170,8 +178,9 @@ apply_async_activation_offload(model, activation_offload_modules=[])
 
 Args:
 - `model`: The model to apply offloading to.
-- `activation_offload_modules`: Explicit module-name patterns, or `[]` to discover
-  targets from `model._no_split_modules`. Missing or unmatched targets raise an error.
+- `activation_offload_modules`: Explicit module-name patterns, or `[]` to select the mode's default targets.
+- `attention_grad`: Use the model's `_get_attention_grad_targets()` mapping of blocks to
+  attention modules. The default (`False`) uses `model._no_split_modules` and prefetches on unpack.
 - `host_cache_limit_bytes`: Optional idle pinned-buffer cache budget for this call.
 - `host_buffer_pool`: Optional shared `PinnedBufferPool` for multiple model roots;
   mutually exclusive with `host_cache_limit_bytes`.

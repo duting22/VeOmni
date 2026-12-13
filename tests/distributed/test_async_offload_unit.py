@@ -16,6 +16,7 @@
 
 from functools import partial
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -31,6 +32,7 @@ from veomni.distributed.async_offload import (
     PinnedBufferPool,
     SwapTensor,
     _has_private_dense_storage,
+    _register_attention_grad_prefetch,
     _unpack_swap_tensor,
     apply_async_activation_offload,
     base_check_fn,
@@ -76,6 +78,43 @@ class _AsyncOffloadFSDPModel(nn.Module):
         for layer in self.layers:
             hidden_states = layer(hidden_states)
         return hidden_states
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("tuple_output", [False, True])
+def test_attention_grad_hook_prefetches_only_the_preceding_input(tuple_output):
+    class Attention(nn.Module):
+        def forward(self, x):
+            out = x * 2
+            return (out, None) if tuple_output else out
+
+    block = Attention()
+    previous = Mock(stat="host")
+    manager = SimpleNamespace(
+        getcnt=SimpleNamespace(get_prefetch_keys=lambda i: [i - 1]),
+        items={1: previous},
+        swap_stream=object(),
+    )
+    _register_attention_grad_prefetch(block, manager, 2)
+    x = torch.ones(4, requires_grad=True)
+    output = block(x)
+    previous.launch_h2d.assert_not_called()
+    (output[0] if tuple_output else output).sum().backward()
+    previous.launch_h2d.assert_called_once_with(manager.swap_stream)
+    torch.testing.assert_close(x.grad, torch.full_like(x, 2))
+    previous.stat = "h2d"
+    output = block(x)
+    (output[0] if tuple_output else output).sum().backward()
+    previous.launch_h2d.assert_called_once_with(manager.swap_stream)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_attention_grad_requires_async_offload_and_explicit_targets():
+    assert OffloadConfig(enable_async_activation=True).activation_offload_prefetch == "unpack"
+    with pytest.raises(ValueError, match="enable_async_activation"):
+        OffloadConfig(activation_offload_prefetch="attention_grad")
+    with pytest.raises(ValueError, match="does not support attention_grad"):
+        apply_async_activation_offload(nn.Linear(4, 4), [], attention_grad=True)
 
 
 def test_offload_config_allows_no_modules_for_auto_discovery():
@@ -430,7 +469,8 @@ def test_unpack_swap_tensor_survives_repeated_access():
     not (IS_CUDA_AVAILABLE or IS_NPU_AVAILABLE),
     reason="CUDA or NPU is required for async D2H/H2D validation",
 )
-def test_async_offload_accelerator_gradient_parity_and_peak_memory():
+@pytest.mark.parametrize("attention_grad", [False, True])
+def test_async_offload_accelerator_gradient_parity_and_peak_memory(attention_grad):
     device_api = get_torch_device()
     device = torch.device(get_device_type())
     device_api.synchronize()
@@ -450,8 +490,12 @@ def test_async_offload_accelerator_gradient_parity_and_peak_memory():
         def forward(self, hidden_states):
             return torch.nn.functional.gelu(self.proj(hidden_states))
 
+    class Stack(nn.Sequential):
+        def _get_attention_grad_targets(self):
+            return {block: block.proj for block in self}
+
     def make_model():
-        model = nn.Sequential(*(Block() for _ in range(4))).to(device)
+        model = Stack(*(Block() for _ in range(4))).to(device)
         model.train()
         return model
 
@@ -477,7 +521,7 @@ def test_async_offload_accelerator_gradient_parity_and_peak_memory():
 
     offloaded = make_model()
     offloaded.load_state_dict(initial_state)
-    apply_async_activation_offload(offloaded, ["0", "1", "2", "3"])
+    apply_async_activation_offload(offloaded, ["0", "1", "2", "3"], attention_grad=attention_grad)
 
     device_api.reset_peak_memory_stats()
     offloaded_before = device_api.memory_allocated()

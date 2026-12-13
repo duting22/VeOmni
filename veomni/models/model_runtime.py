@@ -353,10 +353,16 @@ class VeOmniModelRuntime:
         if offload_config.enable_async_activation:
             from ..distributed.async_offload import apply_async_activation_offload
 
+            attention_grad = offload_config.activation_offload_prefetch == "attention_grad"
+            if attention_grad:
+                gc = self.args.accelerator.gradient_checkpointing
+                if not gc.enable or gc.enable_reentrant:
+                    raise ValueError("attention_grad prefetch requires non-reentrant gradient checkpointing.")
             apply_async_activation_offload(
                 self.model,
                 offload_config.activation_offload_modules,
                 host_cache_limit_bytes=int(offload_config.activation_offload_host_cache_limit_gb * 1024**3),
+                attention_grad=attention_grad,
             )
 
     def _recompute_context(self):
@@ -386,7 +392,10 @@ class VeOmniModelRuntime:
                 "model.accelerator.gradient_checkpointing.enable_reentrant=True cannot express: "
                 "reentrant checkpointing takes no context_fn. Set enable_reentrant=False."
             )
-        return recompute_utils.build_policy(
+        offload = self.args.accelerator.offload_config
+        attention_grad = offload.enable_async_activation and offload.activation_offload_prefetch == "attention_grad"
+        # Allow SAC on other blocks. Check the actual offload targets against the policy below.
+        policy = recompute_utils.build_policy(
             enabled=gc_cfg.enable,
             enable_reentrant=gc_cfg.enable_reentrant,
             early_stop=gc_cfg.early_stop,
@@ -394,10 +403,23 @@ class VeOmniModelRuntime:
             selective_recompute_layers=gc_cfg.selective_recompute_layers,
             save_ops=gc_cfg.save_ops,
             recompute_context=self._recompute_context(),
-            offload_active=self.args.accelerator.offload_config.enable_activation
-            or self.args.accelerator.offload_config.enable_async_activation,
+            offload_active=offload.enable_activation or (offload.enable_async_activation and not attention_grad),
             compile_enabled=self.args.accelerator.torch_compile.enable,
         )
+        if attention_grad and policy.active:
+            stack, _ = recompute_utils.discover_block_stack(self.model, self.args.basic_modules)
+            if stack is not None:
+                for index, block in enumerate(stack.modules):
+                    if not hasattr(block, "_veomni_offload_manager"):
+                        continue
+                    plan = recompute_utils.plan_block(policy, index, stack.total)
+                    if plan.decision is not recompute_utils.Decision.FULL:
+                        raise ValueError(
+                            "attention_grad requires full recomputation for each selected block, "
+                            f"but {stack.fqn} block {index} uses {plan.decision.name}. "
+                            "Adjust activation_offload_modules or the recomputation policy."
+                        )
+        return policy
 
     def _build_parallelized_model(self) -> None:
         """FSDP2/DDP-wrap the model and load its weights.

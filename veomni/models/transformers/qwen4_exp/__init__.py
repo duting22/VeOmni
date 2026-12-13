@@ -16,6 +16,14 @@ from veomni.models.registry import MODELING_REGISTRY
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
+def _get_attention_grad_targets(self):
+    """Map text blocks in forward order to the module producing their attention output."""
+    return {
+        block: block.linear_attn if block.layer_type == "linear_attention" else block.self_attn
+        for block in self.model.language_model.layers
+    }
+
+
 @MODELING_REGISTRY.register("qwen4_exp")
 def register_qwen4_exp_modeling(architecture: str):
     """Register the Qwen4-Exp VLM SFT implementation for the active device."""
@@ -34,6 +42,7 @@ def register_qwen4_exp_modeling(architecture: str):
     else:
         from .generated.patched_modeling_qwen4_exp_gpu import Qwen4ExpForConditionalGeneration
 
+    Qwen4ExpForConditionalGeneration._get_attention_grad_targets = _get_attention_grad_targets
     Qwen4ExpForConditionalGeneration._create_checkpoint_tensor_converter = staticmethod(
         create_qwen4_exp_checkpoint_tensor_converter
     )

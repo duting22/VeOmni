@@ -12,15 +12,14 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-"""QHC kernel family: gated mixing with injection, and mixing without injection.
+"""QHC gated mixing, final mixing, and residual writeback.
 
-Eager is the portable reference. The fused Triton and Ascend C implementations
-are explicit opt-ins for Ascend 950.
+Ascend 950 supports Ascend C for mixing and Triton for residual writeback.
 """
 
 from ...registry import register_op
 from .._ascend950 import Ascend950KernelRequirement
-from . import ascendc, eager, residual, triton
+from . import ascendc, eager, residual
 
 
 register_op("qhc", "residual", "eager", wrapper=residual.eager, description="Broadcast four-way residual writeback")
@@ -49,26 +48,6 @@ register_op(
     "eager",
     wrapper=eager.mixer,
     description="PyTorch grouped offset normalization, native QHC projections and gated mixing",
-)
-
-register_op(
-    "qhc",
-    "gated",
-    "triton",
-    wrapper=triton.gated,
-    description="Ascend 950 complete Triton QHC with native GEMMs, gated mixing and injection",
-    requirement=Ascend950KernelRequirement(),
-    requires=("triton", "torch_npu"),
-)
-
-register_op(
-    "qhc",
-    "mixer",
-    "triton",
-    wrapper=triton.mixer,
-    description="Ascend 950 complete Triton QHC with native GEMMs and gated mixing",
-    requirement=Ascend950KernelRequirement(),
-    requires=("triton", "torch_npu"),
 )
 
 register_op(

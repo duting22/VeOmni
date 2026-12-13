@@ -31,7 +31,6 @@ def validate_inputs(
     *,
     hc_count: int,
     eps: float,
-    fused: bool = False,
 ) -> int:
     """Validate flat features and bias-free linear weights, returning group width.
 
@@ -64,6 +63,4 @@ def validate_inputs(
         raise TypeError("QHC projection weights must have the input dtype")
     if not x.is_floating_point() or not norm_weight.is_floating_point():
         raise TypeError("QHC requires floating-point input and norm weight")
-    if fused and (x.dtype != torch.bfloat16 or norm_weight.dtype not in (torch.bfloat16, torch.float32)):
-        raise TypeError("Ascend 950 Triton QHC requires BF16 input/projections and BF16/FP32 norm weight")
     return total_size // hc_count

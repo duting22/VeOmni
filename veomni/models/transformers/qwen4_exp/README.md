@@ -230,36 +230,26 @@ sparse attention pairs within each packed sample.
 
 ## Optional Ascend 950 grouped RMSNorm and QHC
 
-The following fields select the two paths independently:
+On Ascend 950/A5, select the grouped RMSNorm and QHC backends independently.
 
 ```yaml
 model:
   ops_implementation:
     rms_norm_grouped_implementation: triton
-    qhc_implementation: triton
+    qhc_implementation: ascendc
 ```
 
-Both selections require Ascend 950/A5 (arch35), BF16 inputs, and Triton-Ascend.
-`rms_norm_grouped_implementation` defaults to `null`, inheriting
-`rms_norm_implementation`; `eager` forces grouped PyTorch normalization.
-It covers grouped offset norms in QHC and PLE, while ordinary norms keep their
-existing selection. `qhc_implementation` defaults to `eager` and preserves
-calls to the norm and projection modules. Its `triton` path includes grouped
-normalization within QHC, so the standalone grouped norm is not executed again.
+`rms_norm_grouped_implementation` controls grouped offset norms in PLE and
+eager QHC. The default `null` inherits `rms_norm_implementation`. Use `eager`
+for PyTorch or `triton` for BF16 inputs with Triton-Ascend.
 
-The QHC fusion uses native GEMMs for projections and Triton for normalization
-and elementwise forward/backward work. It requires plain bias-free `nn.Linear`
-projections with materialized local weights, no hooks on participating child
-modules, and no separately FSDP-sharded children. Keep FSDP wrapping at the decoder
-layer. Unsupported hardware, missing dependencies, and compilation errors raise
-without falling back to eager. Parameters and checkpoint keys are preserved;
-MTP remains unsupported, and vision-tower training behavior is unchanged. See
+`qhc_implementation` controls the gated QHC blocks and the final mixer.
+The default `eager` calls the norm and projection modules. With `ascendc`,
+CANN TextGatedResidual performs grouped normalization inside QHC and requires
+BF16 inputs, the `cann_ops_transformer_qhc_trial` wheel and its custom OPP.
+Keep FSDP wrapping at the decoder layer. See
 [op selection](../../../../docs/design/op_selection.md#qwen4-exp-grouped-rmsnorm-and-qhc)
-for the full selection contract.
-
-Set `qhc_implementation: ascendc` to use the Ascend 950 CANN QHC backend.
-It requires the `cann_ops_transformer_qhc_trial` wheel and its custom OPP.
-The gated QHC blocks and the final mixer both use `qhc_implementation`.
+for projection and hook requirements.
 
 Use `--model.ops_implementation.qhc_residual_implementation triton` on Ascend
 950 to fuse the four-way residual writeback after attention and after the MLP.

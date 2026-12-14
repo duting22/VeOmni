@@ -63,6 +63,13 @@ def test_freeze_vit_freezes_gemma3_vision_tower(monkeypatch):
     assert all(param.requires_grad for param in model.model.language_model.parameters())
 
 
+def test_full_attention_rejects_context_parallelism_before_model_build():
+    args = SimpleNamespace(qsa_full_attention=True, accelerator=SimpleNamespace(cp_size=2))
+    runtime = unbuilt_runtime(args, cls=VLMModelRuntime)
+    with pytest.raises(ValueError, match="qsa_full_attention requires cp_size=1"):
+        runtime._build_model()
+
+
 @pytest.mark.parametrize("bf16", [False, True])
 def test_freeze_only_qwen4_exp_ngram_tables(monkeypatch, bf16):
     ops = make_eager_ops_config()

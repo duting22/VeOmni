@@ -14,6 +14,7 @@
 
 """Packed Qwen4-Exp attention and frozen PLE tables on Ascend."""
 
+from itertools import accumulate
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -64,6 +65,62 @@ def _parallel_states():
     unsharded = _init_parallel_state(dp_size=2, dp_shard_size=2, device_type="npu")
     ulysses = _init_parallel_state(ulysses_size=2, device_type="npu", name="ulysses")
     return unsharded, ulysses
+
+
+def _check_full_attention():
+    device = torch.device("npu", dist.get_rank())
+    unsharded, ulysses = _parallel_states()
+    torch.manual_seed(51)
+    config = _config()
+    layer = modeling.Qwen4ExpTextAttention(config, 0).to(device=device, dtype=torch.bfloat16)
+    rotary = modeling.Qwen4ExpTextRotaryEmbedding(config).to(device)
+    # The middle document spans both ranks. Each side also has its own document boundary.
+    lengths = [37, 121, 98]
+    cu = torch.tensor([0, *accumulate(lengths)], device=device, dtype=torch.int32)
+    pos = torch.cat([torch.arange(n, device=device) for n in lengths])[None, None].expand(3, 1, -1)
+    x = torch.randn(1, sum(lengths), config.hidden_size, device=device, dtype=torch.bfloat16)
+    dy = torch.randn_like(x)
+    with torch.no_grad():
+        for t in (*layer.parameters(), x, dy):
+            dist.broadcast(t, 0)
+    cos, sin = rotary(x, pos)
+    params = {name: p for name, p in layer.named_parameters() if not name.startswith("indexer.")}
+    with use_parallel_state(unsharded):
+        ref = x.detach().requires_grad_()
+        outputs = []
+        for start, n in zip([0, *accumulate(lengths[:-1])], lengths, strict=True):
+            part = slice(start, start + n)
+            outputs.append(layer(ref[:, part], (cos[:, part], sin[:, part]), attention_mask=None)[0])
+        expected = torch.cat(outputs, dim=1)
+        expected.backward(dy)
+        grads = {name: p.grad.float() for name, p in params.items()}
+    layer.zero_grad(set_to_none=True)
+    with use_parallel_state(ulysses):
+        start = dist.get_rank() * 128
+        local = slice(start, start + 128)
+        shard = x[:, local].detach().requires_grad_()
+        actual = layer(
+            shard,
+            (cos[:, local], sin[:, local]),
+            attention_mask=None,
+            cu_seq_lens_q=cu,
+            cu_seq_lens_k=cu,
+            max_length_q=max(lengths),
+            max_length_k=max(lengths),
+            packed_seq_lens=lengths,
+        )[0]
+        actual.backward(dy[:, local].contiguous())
+        reduced = {name: p.grad.float() for name, p in params.items()}
+        for grad in reduced.values():
+            dist.all_reduce(grad)
+    for name, got, want in [
+        ("output", actual, expected[:, local]),
+        ("dx", shard.grad, ref.grad[:, local]),
+        *((key, reduced[key], grads[key]) for key in params),
+    ]:
+        error = (got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-8)
+        assert error < 0.015, f"{name} relative L2: {error}"
+    assert all(p.grad is None for p in layer.indexer.parameters())
 
 
 def _check_shared_ple(tmp_path):
@@ -139,6 +196,11 @@ def _check_shared_ple(tmp_path):
             torch.testing.assert_close(actual[:, 0], torch.tensor([0.0, 1.0, 2.0, 0.0]))
         finally:
             storage.close()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
+def test_ulysses_full_attention_matches_separate_documents():
+    torchrun(_check_full_attention, 2)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))

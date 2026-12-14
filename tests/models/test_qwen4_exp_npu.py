@@ -35,6 +35,8 @@ from veomni.models.transformers.qwen4_exp.checkpoint_tensor_converter import (
 )
 from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_npu as modeling
 from veomni.models.transformers.qwen4_exp.host_ple import NodeSharedPLE, prefetch_host_tables
+from veomni.models.transformers.qwen4_exp.qsa_metadata import prepare_qsa_metadata
+from veomni.ops import VeomniOp
 from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
 from veomni.ops.kernels.ple_lookup.node_shared_host import prefetch
 from veomni.utils.device import IS_NPU_AVAILABLE
@@ -123,6 +125,46 @@ def _check_full_attention():
     assert all(p.grad is None for p in layer.indexer.parameters())
 
 
+@torch.no_grad()
+def _check_ulysses_indexer():
+    from cann_ops_transformer import ops
+
+    rank = dist.get_rank()
+    device = torch.device("npu", rank)
+    unsharded, ulysses = _parallel_states()
+    config = _config()
+    config.qsa_full_attention = False
+    config.indexer_n_heads, config.indexer_kv_heads, config.indexer_head_dim = 16, 1, 128
+    config.indexer_budget, config.indexer_compress_ratio = 32, 4
+    torch.manual_seed(83)
+    layer = modeling.Qwen4ExpTextQSAIndexer(config, 0).to(device=device, dtype=torch.bfloat16)
+    lengths = [3, 190, 63]
+    cu = torch.tensor([0, *accumulate(lengths)], device=device, dtype=torch.int32)
+    x = torch.randn(1, sum(lengths), config.hidden_size, device=device, dtype=torch.bfloat16)
+    for t in (*layer.parameters(), x):
+        dist.broadcast(t, 0)
+    phase = torch.arange(sum(lengths), device=device, dtype=torch.float32)[None, :, None].expand(1, -1, 32)
+    cos, sin = phase.cos().bfloat16(), phase.sin().bfloat16()
+    # Reuse packed boundaries across layers, but recompute the selection for new inputs.
+    inputs = (x, x.flip(1))
+    with use_parallel_state(unsharded):
+        expected = [layer(h, (cos, sin), None, None, cu, packed_seq_lens=lengths) for h in inputs]
+    with (
+        use_parallel_state(ulysses),
+        patch.object(ops, "lightning_indexer_metadata", wraps=ops.lightning_indexer_metadata) as build,
+    ):
+        layer.veomni_qsa_indexer = VeomniOp("qsa_indexer", "standard", "ascendc")
+        local = slice(rank * 128, (rank + 1) * 128)
+        meta = prepare_qsa_metadata(1, 128, 4, rank, 2, device, cu, lengths)
+        for h, ref in zip(inputs, expected, strict=True):
+            actual = layer(
+                h[:, local], (cos[:, local], sin[:, local]), None, None, cu, packed_seq_lens=lengths, qsa_metadata=meta
+            )
+            # Block order is immaterial. Include the uncompressed causal tail.
+            torch.testing.assert_close(actual.sort().values, ref[:, local].sort().values)
+        build.assert_called_once()
+
+
 def _check_shared_ple(tmp_path):
     rank = dist.get_rank()
     device = torch.device("npu", rank)
@@ -206,3 +248,9 @@ def test_ulysses_full_attention_matches_separate_documents():
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
 def test_node_shared_ple_lookup_replay_and_restore(tmp_path):
     torchrun(_check_shared_ple, 2, tmp_path)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
+def test_ulysses_ascendc_indexer_matches_unsharded_eager():
+    pytest.importorskip("cann_ops_transformer")
+    torchrun(_check_ulysses_indexer, 2)

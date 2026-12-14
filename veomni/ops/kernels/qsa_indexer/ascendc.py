@@ -10,12 +10,17 @@ import torch
 class PackedBlockLayout:
     """Forward-local CANN metadata for documents with at least one compressed key."""
 
-    def __init__(self, lengths, ratio, device):
+    def __init__(self, lengths, ratio, device, *, prefix_lengths=None, query_offset=0, key_rows=None):
         self.lengths = lengths
+        self.prefix_lengths = lengths if prefix_lengths is None else prefix_lengths
+        self.query_offset = query_offset
+        self.key_rows = slice(None) if key_rows is None else key_rows
         self.ratio = ratio
         self.device = device
-        self.active_lengths = tuple(length for length in lengths if length >= ratio)
-        self.max_length = max(self.active_lengths, default=0)
+        # A short local fragment can still see complete blocks on an earlier rank.
+        self.active_lengths = tuple(q for q, p in zip(lengths, self.prefix_lengths) if p >= ratio)
+        self.active_prefixes = tuple(p for p in self.prefix_lengths if p >= ratio)
+        self.max_blocks = max(self.active_prefixes, default=0) // ratio
         self._shapes = {}
 
     @cached_property
@@ -26,18 +31,18 @@ class PackedBlockLayout:
         return torch.cat(
             [
                 torch.arange(end - length, end, device=self.device)
-                for length, end in zip(self.lengths, accumulate(self.lengths))
-                if length >= self.ratio
+                for length, end, prefix in zip(self.lengths, accumulate(self.lengths), self.prefix_lengths)
+                if prefix >= self.ratio
             ]
         )
 
     @cached_property
     def options(self):
         """Build compressed packed boundaries once on the current device."""
-        lengths, ratio = self.active_lengths, self.ratio
+        lengths, prefixes, ratio = self.active_lengths, self.active_prefixes, self.ratio
         n = len(lengths)
         boundaries = torch.tensor(
-            [0, *accumulate(lengths), 0, *accumulate(s // ratio for s in lengths), *(s % ratio for s in lengths)],
+            [0, *accumulate(lengths), 0, *accumulate(p // ratio for p in prefixes), *(p % ratio for p in prefixes)],
             dtype=torch.int32,
             device=self.device,
         )
@@ -64,8 +69,8 @@ class PackedBlockLayout:
                 dim,
                 k,
                 batch_size=len(self.active_lengths),
-                max_seqlen_q=self.max_length,
-                max_seqlen_k=self.max_length // self.ratio,
+                max_seqlen_q=max(self.active_lengths),
+                max_seqlen_k=self.max_blocks,
                 **self.options,
             )
             weights = torch.full(
@@ -79,8 +84,8 @@ class PackedBlockLayout:
 def select_block_starts(q, keys, block_starts, block_docs, query_docs, doc_starts, *, layout, topk):
     """Return int32 batch-row-relative token starts, with -1 in unused slots.
 
-    Q is [batch, sequence, heads, 128]. Keys are pooled and rotated, in packed
-    document order. The caller supplies the incomplete causal tail separately.
+    Q is [batch, local sequence, heads, 128]. Keys are pooled and rotated in
+    rank-major order. The caller supplies the incomplete causal tail separately.
     """
     batch, seq, heads, dim = q.shape
     ratio = layout.ratio
@@ -89,10 +94,11 @@ def select_block_starts(q, keys, block_starts, block_docs, query_docs, doc_start
     if ratio not in (1, 4, 128) or not 0 < topk < 2048:
         raise ValueError("CANN QSA requires a compression ratio of 1, 4 or 128 and 1 <= block top-k < 2048.")
     width = min(topk, keys.size(0))
-    pos = torch.arange(seq, device=q.device, dtype=torch.int32).expand(batch, -1)
+    pos = torch.arange(layout.query_offset, layout.query_offset + seq, device=q.device, dtype=torch.int32)
+    pos = pos.expand(batch, -1)
     starts = doc_starts.to(torch.int32)
     visible = (pos - starts + 1) // ratio
-    if layout.max_length // ratio <= topk:
+    if layout.max_blocks <= topk:
         local = torch.arange(width, device=q.device, dtype=torch.int32)
         return (starts[..., None] + ratio * local).masked_fill(local >= visible[..., None], -1)
 
@@ -103,8 +109,15 @@ def select_block_starts(q, keys, block_starts, block_docs, query_docs, doc_start
     flat_q = q.reshape(-1, heads, dim).contiguous()
     active = layout.active_rows
     native_q = flat_q if active is None else flat_q.index_select(0, active)
+    # Keep the full gathered keys below for FP32 tie repair.
     indices, values = lightning_indexer(
-        native_q, keys[:, None].contiguous(), weights, native_k, metadata=metadata, return_value=1, **layout.options
+        native_q,
+        keys[layout.key_rows, None].contiguous(),
+        weights,
+        native_k,
+        metadata=metadata,
+        return_value=1,
+        **layout.options,
     )
     # CANN returns a top-k set, not a score-sorted list. Drop the weakest
     # candidate and take the gap to the runner-up, irrespective of their slots.

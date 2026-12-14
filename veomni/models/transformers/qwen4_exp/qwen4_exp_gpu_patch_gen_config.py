@@ -1985,7 +1985,7 @@ def qwen4_exp_text_model_forward_patched(
     if (
         not cache_active
         and not getattr(self.config, "qsa_full_attention", False)
-        and "full_attention" in getattr(self.config, "layer_types", ())
+        and any(layer in ("qwen_sparse_attention", "full_attention") for layer in self.config.layer_types)
     ):
         qsa_metadata = prepare_qsa_metadata(
             inputs_embeds.shape[0],

@@ -14,6 +14,7 @@
 
 """Qwen4-Exp routing, attention dispatch and frozen table contracts."""
 
+from dataclasses import replace
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -27,6 +28,7 @@ from veomni.checkpoint.dcp_checkpointer import _FrozenHostStager
 from veomni.models.configuration_base import as_veomni_config
 from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_npu as modeling
 from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
+from veomni.models.transformers.qwen4_exp.qsa_metadata import prepare_qsa_metadata
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -75,6 +77,13 @@ def test_router_uses_learned_probabilities_and_gradients(normalize, forced):
     torch.testing.assert_close(
         torch.autograd.grad(weights[:, 0].sum(), args), torch.autograd.grad(expected[:, 0].sum(), args)
     )
+
+
+def test_indexer_metadata_survives_dataclass_rebuild():
+    bounds = torch.tensor([0, 3, 14, 16], dtype=torch.int32)
+    meta = prepare_qsa_metadata(1, 16, 4, 0, 1, torch.device("cpu"), bounds)
+    rebuilt = replace(meta, block_starts=meta.block_starts.clone())
+    assert rebuilt.ascendc_indexer_layout is meta.ascendc_indexer_layout
 
 
 def test_async_checkpoint_borrows_only_frozen_host_views():

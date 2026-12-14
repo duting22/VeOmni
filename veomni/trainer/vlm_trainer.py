@@ -119,7 +119,7 @@ class VLMMModelArguments(ModelArguments):
     qsa_full_attention: bool = field(
         default=False,
         metadata={
-            "help": "Replace Qwen4-Exp QSA with full causal FA2 attention, skipping the indexer. Requires CP/SP=1."
+            "help": "Replace Qwen4-Exp QSA with full causal FA2, skipping the indexer. Supports Ulysses with cp_size=1."
         },
     )
 
@@ -136,8 +136,8 @@ class VLMModelRuntime(VeOmniModelRuntime):
 
     def _build_model(self):
         args: VLMMModelArguments = self.args
-        if args.qsa_full_attention and (args.accelerator.cp_size > 1 or args.accelerator.ulysses_size > 1):
-            raise ValueError("model.qsa_full_attention currently requires cp_size=ulysses_size=1.")
+        if args.qsa_full_attention and args.accelerator.cp_size > 1:
+            raise ValueError("model.qsa_full_attention requires cp_size=1. Use ulysses_size for sequence parallelism.")
         logger.info_rank0("Build model")
         self.model = build_foundation_model(
             config_path=args.config_path,

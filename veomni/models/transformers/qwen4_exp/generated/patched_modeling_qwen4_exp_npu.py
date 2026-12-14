@@ -1363,7 +1363,7 @@ class Qwen4ExpTextAttention(nn.Module):
     # 2. Apply RoPE before the existing KV gather.
     # 3. Dispatch attention and preserve the output gate and projection.
     # 4. Share packed metadata with the sparse indexer.
-    # 5. Opt into full causal FA2, bypassing index selection for CP/SP=1.
+    # 5. Full causal FA2 uses the standard Ulysses exchange for sequence-local Q/K/V.
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1378,8 +1378,8 @@ class Qwen4ExpTextAttention(nn.Module):
         # --- Patch.5 ---
         full_attention = getattr(self.config, "qsa_full_attention", False)
         if full_attention:
-            if sp_enabled or past_key_values is not None:
-                raise NotImplementedError("Qwen4-Exp full attention currently requires CP/SP=1 and no KV cache.")
+            if parallel_state.cp_enabled or past_key_values is not None:
+                raise NotImplementedError("Qwen4-Exp full attention requires cp_size=1 and no KV cache.")
             if self.veomni_full_attn.impl not in ("flash_attention_2", "veomni_flash_attention_2"):
                 raise ValueError("Qwen4-Exp full attention requires attn_implementation=flash_attention_2.")
             if attention_mask is not None:
@@ -1440,7 +1440,9 @@ class Qwen4ExpTextAttention(nn.Module):
                 self.layer_idx,
             )
             query_states = query_states.transpose(1, 2)
-        elif sp_enabled:
+        elif sp_enabled and not full_attention:
+            # Only sparse QSA needs global KV. FA2 exchanges all three local projections
+            # for full sequences per head and applies the global packed boundaries.
             query_states = query_states.transpose(1, 2)
             key_states = all_gather_kv(key_states.transpose(1, 2), sp_group)
             value_states = all_gather_kv(value_states.transpose(1, 2), sp_group)
@@ -2508,6 +2510,16 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
             packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
                 cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], sequence_length
             )
+        full_attention = getattr(self.config, "qsa_full_attention", False)
+        if full_attention and cu_seq_lens_q is not None:
+            # Direct callers may supply only Q boundaries. FA2 needs all four
+            # arguments to keep packed samples isolated after the Ulysses exchange.
+            if kwargs.get("cu_seq_lens_k") is None:
+                kwargs["cu_seq_lens_k"] = cu_seq_lens_q
+            if kwargs.get("max_length_q") is None:
+                kwargs["max_length_q"] = max(packed_seq_lens)
+            if kwargs.get("max_length_k") is None:
+                kwargs["max_length_k"] = kwargs["max_length_q"]
         cache_active = bool(use_cache or past_key_values is not None)
         cached_single_segment = cache_active and packed_seq_lens is not None and len(packed_seq_lens) == 1
         if cache_active and self.config.ple_layer_ids and cu_seq_lens_q is not None and not cached_single_segment:
@@ -2634,8 +2646,11 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         qsa_metadata = None
         if (
             not cache_active
-            and not getattr(self.config, "qsa_full_attention", False)
-            and any(layer in ("qwen_sparse_attention", "full_attention") for layer in self.config.layer_types)
+            and not full_attention
+            and any(
+                layer in ("qwen_sparse_attention", "full_attention")
+                for layer in getattr(self.config, "layer_types", ())
+            )
         ):
             qsa_metadata = prepare_qsa_metadata(
                 inputs_embeds.shape[0],
@@ -3829,7 +3844,6 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             ple_input_ids is not None
             and getattr(getattr(text_config, "ops_config", None), "ple_lookup_implementation", None)
             == "node_shared_host"
-            and not sp_enabled
             and past_key_values is None
             and not kwargs.get("use_cache")
             and "cu_seq_lens_q" in lm_kwargs
@@ -3837,12 +3851,17 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
             # Match the recurrent mask's padding semantics without synchronizing
             # the device to check whether the supplied mask consists of all ones.
             mask = None
+            global_seq_len = ple_input_ids.size(1) * sp_size
             if isinstance(attention_mask, dict):
                 mask = attention_mask.get("linear_attention")
-            elif attention_mask is not None and attention_mask.ndim == 2 and ple_input_ids.size(1) > 1:
-                mask = attention_mask[:, -ple_input_ids.size(1) :]
+            elif attention_mask is not None and attention_mask.ndim == 2 and global_seq_len > 1:
+                mask = attention_mask[:, -global_seq_len:]
             prepared_ids = ple_input_ids
             if mask is not None:
+                # The collator keeps the mask global. Mask this rank's IDs before
+                # ngram_ids exchanges history with the other sequence shards.
+                if sp_enabled:
+                    mask = slice_input_tensor(mask, dim=-1, padding=False, group=sp_group)
                 eos = text_config.eos_token_id
                 prepared_ids = torch.where(mask.bool(), ple_input_ids, eos[0] if isinstance(eos, list) else eos)
             lm_kwargs["ple_host_requests"] = prefetch_host_tables(

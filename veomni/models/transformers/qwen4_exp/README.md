@@ -83,6 +83,8 @@ container before launch.
 Each rank gathers its selected rows on a CPU worker and transfers the result
 from pinned memory in the activation dtype. Packed VLM training starts the
 lookup before vision encoding when the token IDs and boundaries are available.
+With Ulysses, each rank masks its local IDs and exchanges n-gram history at
+shard boundaries before submitting only its own rows to the CPU worker.
 The pinned result belongs to the microbatch and is reused by its checkpointed
 layer during backward. Allow additional host memory for the per-rank gather
 workspace and the pinned rows of live microbatches.
@@ -214,7 +216,11 @@ calls prepare their own metadata through the same validated path.
 Set `--model.qsa_full_attention true` in the VLM trainer to replace QSA with
 full causal attention. This Qwen4-Exp-only option defaults to false and requires
 the existing `model.ops_implementation.attn_implementation=flash_attention_2`
-selection, `cp_size=ulysses_size=1`, and no KV cache. EP and FSDP remain supported.
+selection, `cp_size=1`, and no KV cache. Ulysses, EP and FSDP are supported.
+With Ulysses, FA2 exchanges local Q/K/V for full sequences on a subset of heads
+and returns the local token shard. The Ulysses size must divide the query head
+count. KV heads are split or repeated by the standard FA2 adapter. For the
+24-query-head, 2-KV-head model with 16 GDN key heads, use 2, 4 or 8 ranks.
 
 The QSA layers skip their indexer, compact selections and QSA metadata preparation.
 Their Q/K/V projections, normalization, RoPE, output gate and output projection

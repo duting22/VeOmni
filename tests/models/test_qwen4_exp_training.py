@@ -79,6 +79,36 @@ def test_router_uses_learned_probabilities_and_gradients(normalize, forced):
     )
 
 
+def test_full_attention_completes_packed_boundaries_and_bypasses_indexer(monkeypatch):
+    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy/config.json").text_config
+    config.ple_layer_ids = []
+    config.qsa_full_attention = True
+    config.layer_types = ["full_attention"] * config.num_hidden_layers
+    as_veomni_config(config, validate=False)._set_ops_implementation(make_eager_ops_config())
+    model = modeling.Qwen4ExpTextModel(config)
+    bounds = torch.tensor([0, 3, 16], dtype=torch.int32)
+    calls = []
+
+    def attention(module, q, k, v, mask, **kwargs):
+        assert mask is None
+        torch.testing.assert_close(kwargs["cu_seq_lens_q"], bounds)
+        torch.testing.assert_close(kwargs["cu_seq_lens_k"], bounds)
+        assert kwargs["max_length_q"] == kwargs["max_length_k"] == 13
+        calls.append(q.shape)
+        return q.transpose(1, 2), None
+
+    for layer in model.layers:
+        monkeypatch.setattr(layer.self_attn.indexer, "forward", Mock(side_effect=AssertionError("unexpected indexer")))
+        monkeypatch.setattr(layer.self_attn, "veomni_full_attn", Mock(impl="flash_attention_2", side_effect=attention))
+
+    output = model(input_ids=torch.arange(16)[None] + 3, cu_seq_lens_q=bounds, use_cache=False)
+    output.last_hidden_state.sum().backward()
+    assert len(calls) == len(model.layers)
+    for layer in model.layers:
+        assert layer.self_attn.q_proj.weight.grad is not None
+        assert all(p.grad is None for p in layer.self_attn.indexer.parameters())
+
+
 def test_indexer_metadata_survives_dataclass_rebuild():
     bounds = torch.tensor([0, 3, 14, 16], dtype=torch.int32)
     meta = prepare_qsa_metadata(1, 16, 4, 0, 1, torch.device("cpu"), bounds)

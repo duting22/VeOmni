@@ -1667,7 +1667,7 @@ class OpsImplementationConfig:
     )
     qsa_indexer_implementation: Literal["eager", "ascendc"] = field(
         default="eager",
-        metadata={"help": "Qwen4-Exp compressed block selection: 'eager' or Ascend 950 'ascendc' (SP size 1)."},
+        metadata={"help": "Qwen4-Exp QSA indexer: 'eager' or Ascend 950 'ascendc' (Ulysses, cp_size=1)."},
     )
     qsa_attention_implementation: Literal["eager", "tilelang", "torch_npu"] = field(
         default="eager",

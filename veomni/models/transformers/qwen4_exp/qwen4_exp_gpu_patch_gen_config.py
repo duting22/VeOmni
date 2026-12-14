@@ -746,9 +746,12 @@ def qwen4_exp_qsa_indexer_forward_patched(
 
     _, group, rank, world_size = _qwen4_exp_sequence_parallel_state(parallel_state)
     lightning = getattr(self, "veomni_qsa_indexer", None)
-    if lightning is not None and world_size != 1:
-        raise ValueError("Qwen4-Exp CANN QSA indexer requires sequence parallel size 1.")
     batch_size, local_seq_len, _ = hidden_states.shape
+    if lightning is not None:
+        if parallel_state.cp_enabled:
+            raise ValueError("Qwen4-Exp CANN QSA indexer requires cp_size=1. Use Ulysses for sequence parallelism.")
+        if world_size > 1 and batch_size != 1:
+            raise ValueError("Qwen4-Exp CANN QSA indexer with Ulysses requires a single packed batch row.")
     global_seq_len = local_seq_len * world_size
     if global_seq_len + self.compress_ratio > torch.iinfo(torch.int32).max:
         raise ValueError("Qwen4-Exp compact QSA token positions must fit int32, including compression padding.")

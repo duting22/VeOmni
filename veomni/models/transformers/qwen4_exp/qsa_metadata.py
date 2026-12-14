@@ -26,6 +26,9 @@ class HostQSAMetadata:
     counts: tuple[int, ...]
     flat_metadata: tuple[int, ...]
     section_sizes: tuple[int, ...]
+    query_lengths: tuple[int, ...]
+    prefix_lengths: tuple[int, ...]
+    key_rows: slice
 
 
 @dataclass(frozen=True)
@@ -51,7 +54,7 @@ def cached_host_metadata(
 ):
     """Cache immutable integer layouts, including all packed-boundary and rank inputs."""
     # Bucket once, preserving the previous owner-major and within-owner order.
-    # Only Python integers and immutable tuples survive in this bounded cache.
+    # Keep all device tensors out of this bounded cache.
     owned = [[] for _ in range(world_size)]
     for segment_id, (batch_idx, segment_start, segment_end) in enumerate(segments):
         for start in range(segment_start, segment_end - compress_ratio + 1, compress_ratio):
@@ -64,10 +67,30 @@ def cached_host_metadata(
         tuple(segment_id for segment_id, _, _ in gathered_blocks),
         tuple(start for _, _, start in gathered_blocks),
     )
+
+    # CANN right-aligns each local query fragment with a document prefix ending
+    # at the same token. A prefix can include blocks owned by earlier ranks.
+    left = rank * local_seq_len
+    right = left + local_seq_len
+    query_lengths, prefix_lengths = [], []
+    skip = 0
+    for _, start, end in segments:
+        if end <= left:
+            skip += (end - start) // compress_ratio
+        elif start < right:
+            stop = min(end, right)
+            query_lengths.append(stop - max(start, left))
+            prefix_lengths.append(stop - start)
+
+    # Ulysses uses one packed row for CANN, so its key prefixes are contiguous.
+    key_rows = slice(skip, skip + sum(length // compress_ratio for length in prefix_lengths))
     return HostQSAMetadata(
         tuple(len(bucket) for bucket in owned),
         tuple(value for section in sections for value in section),
         tuple(len(section) for section in sections),
+        tuple(query_lengths),
+        tuple(prefix_lengths),
+        key_rows,
     )
 
 
@@ -128,5 +151,12 @@ def prepare_qsa_metadata(
         block_starts,
         local_segment_ids,
         local_segment_starts,
-        PackedBlockLayout(tuple(end - start for _, start, end in segments), compress_ratio, block_starts.device),
+        PackedBlockLayout(
+            host.query_lengths,
+            compress_ratio,
+            block_starts.device,
+            prefix_lengths=host.prefix_lengths,
+            query_offset=local_start,
+            key_rows=host.key_rows,
+        ),
     )

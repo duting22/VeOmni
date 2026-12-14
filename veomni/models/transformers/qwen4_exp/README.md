@@ -187,7 +187,18 @@ build `1065f23ed66929b45baa8c2de3168cd825862b35`. VeOmni checks
 
 Set `--model.ops_implementation.qsa_indexer_implementation=ascendc` to use
 the CANN LightningIndexerV2 Ascend C kernel for compressed block selection
-with sequence parallel size 1. The default is `eager`.
+with `cp_size=1`. The default is `eager`.
+
+Ulysses ranks share the same compressed-key all-gather as eager selection.
+The Ascend C indexer expects one packed row under Ulysses. The standard
+collator packs samples along the sequence dimension, so a micro-batch size
+greater than one still produces a single row.
+For each packed document, the kernel right-aligns this rank's queries with
+the key prefix ending at the last local query. The prefix includes complete
+blocks from earlier ranks. The indexer keeps the original gathered order
+for FP32 tie handling. Each local shard must contain at least one compression
+block's worth of tokens. Ranks with no more than the block budget visible
+in any document can emit all visible blocks without calling LightningIndexerV2.
 
 On Ascend 950, the `cann_ops_transformer.ops` package must provide both
 `lightning_indexer` and `lightning_indexer_metadata`. A compatible configuration

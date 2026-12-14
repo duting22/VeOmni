@@ -29,6 +29,7 @@ from veomni.models.configuration_base import as_veomni_config
 from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_npu as modeling
 from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
 from veomni.models.transformers.qwen4_exp.qsa_metadata import prepare_qsa_metadata
+from veomni.ops.kernels.qsa_indexer.ascendc import select_block_starts
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -109,11 +110,28 @@ def test_full_attention_completes_packed_boundaries_and_bypasses_indexer(monkeyp
         assert all(p.grad is None for p in layer.self_attn.indexer.parameters())
 
 
-def test_indexer_metadata_survives_dataclass_rebuild():
+@pytest.mark.parametrize("rank", [0, 1])
+def test_indexer_metadata_survives_dataclass_rebuild_and_respects_shard_prefix(rank):
+    # The second document crosses the rank boundary. The first and last are too short for a complete block.
     bounds = torch.tensor([0, 3, 14, 16], dtype=torch.int32)
-    meta = prepare_qsa_metadata(1, 16, 4, 0, 1, torch.device("cpu"), bounds)
+    meta = prepare_qsa_metadata(1, 8, 4, rank, 2, torch.device("cpu"), bounds)
     rebuilt = replace(meta, block_starts=meta.block_starts.clone())
-    assert rebuilt.ascendc_indexer_layout is meta.ascendc_indexer_layout
+    layout = rebuilt.ascendc_indexer_layout
+    assert layout is meta.ascendc_indexer_layout
+    q = torch.zeros((1, 8, 2, 128), dtype=torch.bfloat16)
+    starts = select_block_starts(
+        q,
+        q.new_zeros(2, 128),
+        meta.block_starts,
+        meta.block_segment_ids,
+        meta.local_segment_ids,
+        meta.local_segment_starts,
+        layout=layout,
+        topk=2,
+    )
+    # The two complete blocks are [3, 6] and [7, 10]. Each becomes visible at its last token.
+    expected = [[3 if 6 <= i < 14 else -1, 7 if 10 <= i < 14 else -1] for i in range(rank * 8, rank * 8 + 8)]
+    torch.testing.assert_close(starts, torch.tensor([expected], dtype=torch.int32))
 
 
 def test_async_checkpoint_borrows_only_frozen_host_views():

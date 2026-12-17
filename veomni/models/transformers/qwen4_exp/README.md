@@ -81,13 +81,15 @@ check the available space with `df -h /dev/shm` inside each training
 container before launch.
 
 Each rank gathers its selected rows on a CPU worker and transfers the result
-from pinned memory in the activation dtype. Packed VLM training starts the
+in the activation dtype. If a pinned allocation runs out of memory, that rank
+uses pageable memory and a blocking copy for the affected IDs or rows. It
+retries pinned allocation on the next lookup. Packed VLM training starts the
 lookup before vision encoding when the token IDs and boundaries are available.
 With Ulysses, each rank masks its local IDs and exchanges n-gram history at
 shard boundaries before submitting only its own rows to the CPU worker.
-The pinned result belongs to the microbatch and is reused by its checkpointed
+The result belongs to the microbatch and is reused by its checkpointed
 layer during backward. Allow additional host memory for the per-rank gather
-workspace and the pinned rows of live microbatches.
+workspace and the rows of live microbatches.
 
 ### Round-robin MoE routing for benchmarks
 

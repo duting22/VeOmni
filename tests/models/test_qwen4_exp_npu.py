@@ -39,6 +39,7 @@ from veomni.models.transformers.qwen4_exp.host_ple import NodeSharedPLE, prefetc
 from veomni.models.transformers.qwen4_exp.qsa_metadata import prepare_qsa_metadata
 from veomni.ops import VeomniOp
 from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
+from veomni.ops.kernels.ple_lookup import node_shared_host
 from veomni.ops.kernels.ple_lookup.node_shared_host import prefetch
 from veomni.utils.device import IS_NPU_AVAILABLE
 from veomni.utils.save_safetensor_utils import get_model_save_state
@@ -303,6 +304,61 @@ def test_ulysses_merged_vision_matches_separate_forwards():
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
 def test_node_shared_ple_lookup_replay_and_restore(tmp_path):
     torchrun(_check_shared_ple, 2, tmp_path)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1, device="accelerator"))
+@pytest.mark.parametrize("fail_ids,fail_rows", [(True, False), (False, True), (True, True)])
+def test_ple_pageable_fallback_and_replay(fail_ids, fail_rows):
+    device = torch.device("npu", torch.npu.current_device())
+    weight = torch.arange(64, dtype=torch.float32).view(8, 8)
+    reader = node_shared_host.HostTableReader(weight, 8, 8, device)
+    table = SimpleNamespace(ready=True, device=device, reader=reader)
+    ids = torch.tensor([6, 2, 0], device=device)
+    expected = weight[[6, 2, 0]].bfloat16()
+    empty = torch.empty
+
+    def allocate(*args, **kwargs):
+        if kwargs.get("pin_memory") and (fail_ids if kwargs["dtype"] == ids.dtype else fail_rows):
+            raise torch.OutOfMemoryError("pinned allocation failed")
+        return empty(*args, **kwargs)
+
+    try:
+        with (
+            patch.object(torch, "empty", allocate),
+            patch.object(reader, "gather", wraps=reader.gather) as gather,
+            patch.object(node_shared_host.logger, "warning") as warn,
+        ):
+            for _ in range(2):
+                request = prefetch(table, ids, torch.bfloat16)
+                torch.testing.assert_close(request.take().cpu(), expected, rtol=0, atol=0)
+                assert gather.call_args.args[0].is_pinned() == (not fail_ids)
+                assert request.rows.is_pinned() == (not fail_rows)
+                request.prefetch_backward(None)
+                torch.testing.assert_close(request.take().cpu(), expected, rtol=0, atol=0)
+            assert warn.call_count == fail_ids + fail_rows
+        recovered = prefetch(table, ids, torch.bfloat16)
+        assert recovered.rows.is_pinned()
+        torch.testing.assert_close(recovered.take().cpu(), expected, rtol=0, atol=0)
+    finally:
+        reader.close()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=1, device="accelerator"))
+def test_ple_buffer_propagates_other_errors():
+    reader = node_shared_host.HostTableReader(torch.zeros(1, 1), 1, 1, torch.device("npu", torch.npu.current_device()))
+    try:
+        with patch.object(torch, "empty", side_effect=RuntimeError("invalid device")) as allocate:
+            with pytest.raises(RuntimeError, match="invalid device"):
+                reader.allocate_buffer("ids", (4,), torch.long)
+            allocate.assert_called_once()
+        errors = [torch.OutOfMemoryError("pinned OOM"), torch.OutOfMemoryError("pageable OOM")]
+        with (
+            patch.object(torch, "empty", side_effect=errors),
+            pytest.raises(torch.OutOfMemoryError, match="pageable OOM"),
+        ):
+            reader.allocate_buffer("rows", (4, 8), torch.bfloat16)
+    finally:
+        reader.close()
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))

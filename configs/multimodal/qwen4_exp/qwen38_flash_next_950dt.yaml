@@ -64,7 +64,7 @@ model:
     offload_config:
       enable_async_activation: true
       activation_offload_prefetch: attention_grad
-      activation_offload_host_cache_limit_gb: 32
+      activation_offload_host_cache_limit_gb: 0
 
 data:
   data_type: conversation

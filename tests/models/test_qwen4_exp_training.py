@@ -25,6 +25,7 @@ from transformers import AutoConfig
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.checkpoint.dcp_checkpointer import _FrozenHostStager
+from veomni.data import data_collator
 from veomni.models.configuration_base import as_veomni_config
 from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_npu as modeling
 from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
@@ -33,6 +34,95 @@ from veomni.ops.kernels.qsa_indexer.ascendc import select_block_starts
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def _vision_sample(image, video):
+    # The video appears first in the prompt but last in the merged ViT input.
+    ids = torch.tensor([1, 121, 121, 2, 120, 3, 4, 5])
+    sample = {
+        "input_ids": ids,
+        "labels": ids.clone(),
+        "position_ids": torch.arange(len(ids)).expand(3, -1),
+        "image_mask": (ids == 120) & image,
+        "video_mask": (ids == 121) & video,
+    }
+    if image:
+        sample.update(pixel_values=torch.randn(4, 96), image_grid_thw=torch.tensor([[1, 2, 2]]))
+    if video:
+        sample.update(pixel_values_videos=torch.randn(8, 96), video_grid_thw=torch.tensor([[2, 2, 2]]))
+    return sample
+
+
+@pytest.mark.parametrize("image,video", [(True, True), (False, True), (True, False), (False, False)])
+def test_merge_vision_inputs_preserves_embeddings_and_gradients(monkeypatch, image, video):
+    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy/config.json")
+    config.text_config.ple_layer_ids = []
+    as_veomni_config(config, validate=False)._set_ops_implementation(make_eager_ops_config(attn_implementation="sdpa"))
+    model = modeling.Qwen4ExpModel(config)
+    monkeypatch.setattr(type(modeling.get_parallel_state()), "fsdp_enabled", True)
+    monkeypatch.setattr(model.language_model, "forward", lambda **kw: {"last_hidden_state": kw["inputs_embeds"]})
+    sample = _vision_sample(image, video)
+    calls = []
+    model.visual.register_forward_pre_hook(lambda *_: calls.append(1))
+
+    def run(merged):
+        calls.clear()
+        model.zero_grad(set_to_none=True)
+        collate = data_collator.MainCollator(
+            merge_vision_inputs=merged, metadata_collate_func=modeling.qwen4_exp_collate_metadata
+        )
+        output = model(**collate([sample])).last_hidden_state
+        assert len(calls) == (1 if merged else 2)
+        output.square().sum().backward()
+        grads = {name: p.grad.clone() for name, p in model.visual.named_parameters() if p.requires_grad}
+        return output.detach(), grads
+
+    reference, grads = run(False)
+    merged, merged_grads = run(True)
+    torch.testing.assert_close(merged, reference)
+    torch.testing.assert_close(merged_grads, grads, atol=1e-5, rtol=1e-4)
+
+
+def test_merge_vision_inputs_pads_after_packing_before_sp_slice(monkeypatch):
+    sample = _vision_sample(True, True)
+    shards = []
+    for rank in range(2):
+        state = SimpleNamespace(sp_enabled=True, sp_size=2, sp_rank=rank)
+        monkeypatch.setattr(data_collator, "get_parallel_state", Mock(return_value=state))
+        collate = data_collator.MainCollator(
+            merge_vision_inputs=True, metadata_collate_func=modeling.qwen4_exp_collate_metadata
+        )
+        batch = collate([sample])
+        assert "pixel_values_videos" not in batch
+        meta = batch["multimodal_metadata"]
+        assert meta["merged_image_patches"] == 4
+        assert meta["merged_grid_thw_list"] == [[1, 2, 2], [2, 2, 2]]
+        assert meta["vit_merged_cu_seqlens"].tolist() == [0, 4, 8, 12, 16]
+        assert meta["vit_merged_max_seqlen"] == 4
+        shards.append(batch["pixel_values"])
+    expected = torch.cat([sample["pixel_values"], sample["pixel_values_videos"], torch.zeros(4, 96)])
+    torch.testing.assert_close(torch.cat(shards), expected)
+
+
+def test_merge_vision_inputs_preserves_packed_frame_boundaries():
+    with pytest.raises(ValueError, match="vision metadata"):
+        data_collator.MainCollator(merge_vision_inputs=True)
+    collate = data_collator.MainCollator(
+        merge_vision_inputs=True, metadata_collate_func=modeling.qwen4_exp_collate_metadata
+    )
+    first, second = _vision_sample(True, True), _vision_sample(True, False)
+    second["image_grid_thw"] = torch.tensor([[1, 2, 4]])
+    second["pixel_values"] = torch.randn(8, 96)
+    second["image_mask"][5] = True
+    batch = collate([first, second])
+    expected = torch.cat([first["pixel_values"], second["pixel_values"], first["pixel_values_videos"]])
+    torch.testing.assert_close(batch["pixel_values"], expected)
+    assert batch["image_grid_thw"].tolist() == [[1, 2, 2], [1, 2, 4]]
+    assert batch["video_grid_thw"].tolist() == [[2, 2, 2]]
+    meta = batch["multimodal_metadata"]
+    assert meta["merged_image_patches"] == 12
+    assert meta["vit_merged_cu_seqlens"].tolist() == [0, 4, 12, 16, 20]
+    assert meta["vit_merged_max_seqlen"] == 8
 
 
 def test_gdn_pack_norm_requires_fla_npu_recurrence():

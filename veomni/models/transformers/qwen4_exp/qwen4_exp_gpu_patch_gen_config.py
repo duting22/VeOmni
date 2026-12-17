@@ -37,7 +37,7 @@ import torch.nn.functional as F
 from transformers.activations import ACT2FN
 from transformers.cache_utils import Cache, DynamicCache
 from transformers.masking_utils import create_recurrent_attention_mask
-from transformers.modeling_outputs import BaseModelOutputWithPast, BaseModelOutputWithPooling
+from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.qwen4_exp.modeling_qwen4_exp import (
     Qwen4ExpCausalLMOutputWithPast,
     Qwen4ExpModel,
@@ -2197,11 +2197,21 @@ def qwen4_exp_collate_metadata(batch, sp_pad):
     """Precompute Qwen4-Exp position-layout and ViT varlen metadata on CPU."""
     batch["qwen4_exp_position_ids_layout"] = "batch_first"
     multimodal_metadata = {}
-    for modality, grid_key, pixel_key in (
-        ("image", "image_grid_thw", "pixel_values"),
-        ("video", "video_grid_thw", "pixel_values_videos"),
-    ):
-        grid_thw = batch.get(grid_key)
+    grids = [
+        ("image", batch.get("image_grid_thw"), "pixel_values"),
+        ("video", batch.get("video_grid_thw"), "pixel_values_videos"),
+    ]
+    if batch.pop("merge_vision_inputs", False):
+        # The original grids remain available to the text position IDs and FLOPs counter.
+        images = batch.get("image_grid_thw")
+        multimodal_metadata["merged_image_patches"] = int(images.prod(-1).sum()) if images is not None else 0
+        present = [grid for _, grid, _ in grids if grid is not None]
+        if len(present) == 2:
+            multimodal_metadata["merged_grid_thw"] = torch.cat(present)
+        merged_grid = multimodal_metadata.get("merged_grid_thw", present[0] if present else None)
+        grids = [("merged", merged_grid, "pixel_values")]
+
+    for modality, grid_thw, pixel_key in grids:
         if grid_thw is None:
             continue
         grid_thw_list = grid_thw.tolist() if torch.is_tensor(grid_thw) else grid_thw
@@ -2330,23 +2340,7 @@ def qwen4_exp_model_forward_patched(
         if key in kwargs:
             lm_kwargs[key] = kwargs.pop(key)
     multimodal_metadata = kwargs.pop("multimodal_metadata", None) or {}
-    # --- Patch.6: Pass precomputed ViT metadata into the vision model. ---
-    image_vit_kwargs = {
-        "vit_metadata": {
-            "grid_thw_list": multimodal_metadata.get("image_grid_thw_list"),
-            "cu_seqlens": multimodal_metadata.get("vit_image_cu_seqlens"),
-            "max_seqlen": multimodal_metadata.get("vit_image_max_seqlen"),
-        }
-    }
-    video_vit_kwargs = {
-        "vit_metadata": {
-            "grid_thw_list": multimodal_metadata.get("video_grid_thw_list"),
-            "cu_seqlens": multimodal_metadata.get("vit_video_cu_seqlens"),
-            "max_seqlen": multimodal_metadata.get("vit_video_max_seqlen"),
-        }
-    }
-    # --- Patch.6 ---
-
+    merged_image_patches = multimodal_metadata.get("merged_image_patches")
     if position_ids_layout not in (None, "batch_first"):
         raise ValueError(f"Unsupported Qwen4-Exp position_ids layout: {position_ids_layout!r}")
 
@@ -2412,58 +2406,46 @@ def qwen4_exp_model_forward_patched(
             self.language_model, prepared_ids, inputs_embeds.dtype, lm_kwargs["cu_seq_lens_q"]
         )
 
-    if pixel_values is not None:
-        # --- Patch.6: Run the patched vision model and scatter image features. ---
-        with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
-            image_outputs: BaseModelOutputWithPooling = self.visual(
-                pixel_values.type(self.visual.dtype),
-                grid_thw=image_grid_thw,
-                return_dict=True,
-                **image_vit_kwargs,
-            )
-        image_embeds = image_outputs.pooler_output
-        if sp_enabled:
-            image_embeds = gather_outputs(
-                image_embeds,
-                gather_dim=0,
-                group=sp_group,
-            )
-        image_embeds = image_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-        inputs_embeds = inputs_embeds.masked_scatter(image_mask.unsqueeze(-1), image_embeds)
-        # --- Patch.6 ---
-    elif get_parallel_state().fsdp_enabled:
-        # --- Patch.3: Touch the vision path for FSDP when images are absent. ---
-        with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
-            fake_embeds = self.visual.dummy_forward().pooler_output.mean() * 0.0
-        inputs_embeds = inputs_embeds + fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-        # --- Patch.3 ---
+    # Each FSDP rank executes the same number of vision calls, including text-only ranks.
+    if merged_image_patches is not None:
+        grid = image_grid_thw if image_grid_thw is not None else video_grid_thw
+        vision_inputs = [("merged", pixel_values, multimodal_metadata.get("merged_grid_thw", grid))]
+    else:
+        vision_inputs = [
+            ("image", pixel_values, image_grid_thw),
+            ("video", pixel_values_videos, video_grid_thw),
+        ]
 
-    if pixel_values_videos is not None:
-        # --- Patch.6: Run the patched vision model and scatter video features. ---
-        with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
-            video_outputs: BaseModelOutputWithPooling = self.visual(
-                pixel_values_videos.type(self.visual.dtype),
-                grid_thw=video_grid_thw,
-                return_dict=True,
-                **video_vit_kwargs,
-            )
-        video_embeds = video_outputs.pooler_output
-        if sp_enabled:
-            video_embeds = gather_outputs(
-                video_embeds,
-                gather_dim=0,
-                group=sp_group,
-            )
-        video_embeds = video_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-        inputs_embeds = inputs_embeds.masked_scatter(video_mask.unsqueeze(-1), video_embeds)
-        # --- Patch.6 ---
-    elif parallel_state.fsdp_enabled:
-        # --- Patch.3: Touch the vision path for FSDP when videos are absent. ---
-        with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
-            fake_embeds = self.visual.dummy_forward().pooler_output.mean() * 0.0
-        inputs_embeds = inputs_embeds + fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
-        # --- Patch.3 ---
+    for modality, pixels, grid in vision_inputs:
+        if pixels is None:
+            if parallel_state.fsdp_enabled:
+                with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
+                    fake_embeds = self.visual.dummy_forward().pooler_output.mean() * 0.0
+                inputs_embeds = inputs_embeds + fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
+            continue
 
+        vit_metadata = {
+            "grid_thw_list": multimodal_metadata.get(f"{modality}_grid_thw_list"),
+            "cu_seqlens": multimodal_metadata.get(f"vit_{modality}_cu_seqlens"),
+            "max_seqlen": multimodal_metadata.get(f"vit_{modality}_max_seqlen"),
+        }
+        with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
+            embeds = self.visual(
+                pixels.type(self.visual.dtype), grid_thw=grid, return_dict=True, vit_metadata=vit_metadata
+            ).pooler_output
+        if sp_enabled:
+            embeds = gather_outputs(embeds, gather_dim=0, group=sp_group)
+        embeds = embeds.to(inputs_embeds.device, inputs_embeds.dtype)
+        if modality == "merged":
+            # Split after SP gather and spatial merging. Any SP padding is at the tail.
+            image_tokens = merged_image_patches // self.visual.spatial_merge_unit
+            if image_grid_thw is not None:
+                inputs_embeds = inputs_embeds.masked_scatter(image_mask.unsqueeze(-1), embeds[:image_tokens])
+            if video_grid_thw is not None:
+                inputs_embeds = inputs_embeds.masked_scatter(video_mask.unsqueeze(-1), embeds[image_tokens:])
+        else:
+            mask = image_mask if modality == "image" else video_mask
+            inputs_embeds = inputs_embeds.masked_scatter(mask.unsqueeze(-1), embeds)
     if sp_enabled:
         inputs_embeds = slice_input_tensor(
             inputs_embeds,

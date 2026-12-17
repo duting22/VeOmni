@@ -139,9 +139,20 @@ full-block checkpointing.
 
 ### FSDP vision forwards
 
-During FSDP training, each rank runs the vision tower for images and videos.
-A rank whose microbatch lacks either modality runs a dummy forward for that
-modality to keep vision collectives aligned across ranks.
+By default, FSDP ranks run the vision tower twice per microbatch, once for
+images and once for videos. A rank runs a dummy forward for each missing
+modality to keep vision collectives aligned.
+
+Set `--model.merge_vision_inputs=true` in the VLM trainer to run the shared
+vision tower once per microbatch. The collator packs image patches followed
+by video patches before sequence-parallel padding and slicing. Each image
+and each temporal slice of a video keeps its own attention boundary. After
+spatial merging and any sequence-parallel gather, the model uses the original
+image and video masks to restore the embeddings to their prompt positions.
+Only text-only FSDP ranks need a dummy forward.
+
+This can reduce FSDP waits when ranks have similar total patch counts but
+different proportions of images and videos. Each rank keeps its own samples.
 
 Known limitations:
 

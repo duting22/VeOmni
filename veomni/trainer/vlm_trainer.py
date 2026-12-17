@@ -95,6 +95,10 @@ class VLMMDataArguments(DataArguments):
 
 @dataclass
 class VLMMModelArguments(ModelArguments):
+    merge_vision_inputs: bool = field(
+        default=False,
+        metadata={"help": "Pack Qwen4-Exp image and video patches into one vision encoder call per microbatch."},
+    )
     encoder_data_balance: Optional[bool] = field(
         default=False, metadata={"help": "Whether to balance encoder data for qwen3-vl model"}
     )
@@ -150,6 +154,8 @@ class VLMModelRuntime(VeOmniModelRuntime):
             config_kwargs=args.model_config,
         )
         self.model_config = self.model.config
+        if args.merge_vision_inputs and self.model_config.model_type != "qwen4_exp":
+            raise ValueError("model.merge_vision_inputs requires the VeOmni Qwen4-Exp VLM.")
         if args.megamoe_shared_expert_overlap:
             if (
                 self.model_config.model_type != "qwen4_exp"
@@ -382,6 +388,7 @@ class VLMTrainer:
             data_collate_info=data_collate_info,
             metadata_collate_func=metadata_collate_func,
             preserve_pin_memory=self.base.args.data.preserve_pin_memory,
+            merge_vision_inputs=self.base.args.model.merge_vision_inputs,
         )
 
     def on_train_begin(self):

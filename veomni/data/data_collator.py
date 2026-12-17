@@ -259,8 +259,11 @@ class PackingCollator(DataCollator):
     # models / pipelines without multimodal metadata — then this is a no-op.
     metadata_collate_func: Optional[MetadataCollateFunc] = None
     preserve_pin_memory: bool = False
+    merge_vision_inputs: bool = False
 
     def __post_init__(self):
+        if self.merge_vision_inputs and self.metadata_collate_func is None:
+            raise ValueError("model.merge_vision_inputs requires Qwen4-Exp vision metadata collation.")
         self.sp_enabled = get_parallel_state().sp_enabled
         self._cat = _cat_preserving_pin_memory if self.preserve_pin_memory else torch.cat
 
@@ -305,6 +308,10 @@ class PackingCollator(DataCollator):
             for key in feature.keys():
                 batch[key].append(feature[key])
 
+        # Pack images first and videos second in the same allocation, before SP padding and slicing.
+        if self.merge_vision_inputs and "pixel_values_videos" in batch:
+            batch["pixel_values"].extend(batch.pop("pixel_values_videos"))
+
         for key in batch.keys():
             collate_info: DataCollateInfo = self.collate_infos.get(key, None)
             if collate_info is None:
@@ -327,6 +334,9 @@ class PackingCollator(DataCollator):
                 batch[key] = self._cat(batch[key], dim=pack_dim)
                 if pack_dim == -1:
                     batch[key] = batch[key].unsqueeze(0)
+
+        if self.merge_vision_inputs:
+            batch["merge_vision_inputs"] = True
 
         linear_attn_tail_padding_length = 0
         if self.pad_to_length:
@@ -471,6 +481,7 @@ class MainCollator(DataCollator):
     seq_classification: bool = False
     metadata_collate_func: Optional[MetadataCollateFunc] = None
     preserve_pin_memory: bool = False
+    merge_vision_inputs: bool = False
 
     """
     Data collator pipeline with a unified collate info.
@@ -488,6 +499,8 @@ class MainCollator(DataCollator):
             batch. ``None`` for text models. See ``MetadataCollateFunc``.
         preserve_pin_memory:
             Keep pinned inputs in pinned memory through packing and padding.
+        merge_vision_inputs:
+            Pack image and video patches together for the Qwen4-Exp metadata hook.
     """
 
     def __post_init__(self):
@@ -522,6 +535,7 @@ class MainCollator(DataCollator):
                 seq_classification=self.seq_classification,
                 metadata_collate_func=self.metadata_collate_func,
                 preserve_pin_memory=self.preserve_pin_memory,
+                merge_vision_inputs=self.merge_vision_inputs,
             )
         )
         if get_parallel_state().sp_enabled:

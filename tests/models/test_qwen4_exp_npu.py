@@ -28,6 +28,7 @@ from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.launch_utils import torchrun
 from tests.tools.training_utils import make_eager_ops_config
 from veomni.checkpoint.dcp_checkpointer import ModelState
+from veomni.data.data_collator import MainCollator
 from veomni.distributed.parallel_state import _init_parallel_state, use_parallel_state
 from veomni.models.configuration_base import as_veomni_config
 from veomni.models.transformers.qwen4_exp.checkpoint_tensor_converter import (
@@ -123,6 +124,55 @@ def _check_full_attention():
         error = (got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-8)
         assert error < 0.015, f"{name} relative L2: {error}"
     assert all(p.grad is None for p in layer.indexer.parameters())
+
+
+def _check_merged_vision():
+    device = torch.device("npu", dist.get_rank())
+    _, ulysses = _parallel_states()
+    torch.manual_seed(42)
+    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy")
+    config.text_config.ple_layer_ids = []
+    config.vision_config.hidden_size = 4 * 72
+    as_veomni_config(config, validate=False)._set_ops_implementation(
+        make_eager_ops_config(attn_implementation="flash_attention_2")
+    )
+    model = modeling.Qwen4ExpModel(config).to(device=device, dtype=torch.bfloat16)
+    # The first video frame crosses the SP boundary after the 36 image patches.
+    # Spatial merging produces nine image tokens, twelve video tokens and one pad.
+    ids = torch.tensor([121] * 12 + [120] * 9 + [1] * 11)
+    sample = {
+        "input_ids": ids,
+        "labels": ids.clone(),
+        "position_ids": torch.arange(len(ids)).expand(3, -1),
+        "image_mask": ids == 120,
+        "video_mask": ids == 121,
+        "pixel_values": torch.randn(36, 96),
+        "pixel_values_videos": torch.randn(48, 96),
+        "image_grid_thw": torch.tensor([[1, 6, 6]]),
+        "video_grid_thw": torch.tensor([[2, 4, 6]]),
+    }
+
+    def run(merge):
+        model.zero_grad(set_to_none=True)
+        collate = MainCollator(merge_vision_inputs=merge, metadata_collate_func=modeling.qwen4_exp_collate_metadata)
+        batch = torch.utils._pytree.tree_map_only(torch.Tensor, lambda x: x.to(device), collate([sample]))
+        output = model(**batch).last_hidden_state
+        output.float().square().sum().backward()
+        grad = model.visual.blocks[0].attn.qkv.weight.grad.float()
+        dist.all_reduce(grad)
+        return output.detach().float(), grad
+
+    with (
+        use_parallel_state(ulysses),
+        patch.object(
+            model.language_model, "forward", side_effect=lambda **kw: {"last_hidden_state": kw["inputs_embeds"]}
+        ),
+    ):
+        expected = run(False)
+        actual = run(True)
+    for name, got, want in zip(("output", "qkv_grad"), actual, expected, strict=True):
+        error = (got - want).norm() / want.norm().clamp_min(1e-8)
+        assert error < 0.015, f"{name} relative L2: {error}"
 
 
 @torch.no_grad()
@@ -243,6 +293,11 @@ def _check_shared_ple(tmp_path):
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
 def test_ulysses_full_attention_matches_separate_documents():
     torchrun(_check_full_attention, 2)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
+def test_ulysses_merged_vision_matches_separate_forwards():
+    torchrun(_check_merged_vision, 2)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))

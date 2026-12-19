@@ -86,7 +86,13 @@ data:
   dataloader:
     type: native
     num_workers: 4
+    prefetch_factor: 1
     pin_memory: true
+    use_background_prefetcher: true
+    # Request the next step's data once, just before the first microbatch's backward pass.
+    prefetch_on_backward: true
+    # Release the GIL while the pinning thread unmaps shared tensors from workers.
+    release_shared_memory_gil: true
 
 train:
   freeze_vit: false

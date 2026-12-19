@@ -1,5 +1,7 @@
 import types
+from contextlib import nullcontext
 from functools import partial
+from threading import Event
 from typing import Literal
 
 import pytest
@@ -8,9 +10,91 @@ from utils import DummyDataset, process_dummy_example
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data import build_dataloader, build_dataset
 from veomni.data.dynamic_batching import DynamicBatchSizeDataLoader, TextBatchingStrategy
+from veomni.trainer import base
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def test_prefetch_during_first_backward(monkeypatch):
+    """One request per step, with checkpoint state tied to consumption."""
+    ready = [Event() for _ in range(3)]
+
+    class Loader:
+        position = 0
+
+        def __iter__(self):
+            for step in range(3):
+                self.position += 1
+                ready[step].set()
+                yield [step, step]
+
+        def state_dict(self):
+            return {"position": self.position}
+
+    trainer = base.BaseTrainer.__new__(base.BaseTrainer)
+    config = types.SimpleNamespace(use_background_prefetcher=True, prefetch_on_backward=True)
+    trainer.args = types.SimpleNamespace(
+        data=types.SimpleNamespace(dataloader=config), train=types.SimpleNamespace(enable_batch_invariant_mode=False)
+    )
+    trainer.train_dataloader = Loader()
+    trainer.model_fwd_context = trainer.model_bwd_context = nullcontext()
+    trainer.preforward = lambda batch: batch
+    trainer.model = lambda **kwargs: None
+    trainer.model.parallel_state = None
+    monkeypatch.setattr(base, "use_parallel_state", lambda _: nullcontext())
+    backward_started = []
+
+    def postforward(outputs, batch):
+        if not backward_started:
+            assert not ready[1].is_set()
+
+        def backward():
+            assert ready[1].wait(timeout=5)
+            backward_started.append(True)
+
+        return types.SimpleNamespace(backward=backward), {}, {}
+
+    trainer.postforward = postforward
+    it = trainer.data_iterator = trainer._build_data_iterator()
+    try:
+        assert next(it) == [0, 0]
+        trainer.forward_backward_step({})
+        trainer.forward_backward_step({})
+        assert not ready[2].wait(timeout=0.1)
+        assert it.state_dict() == {"position": 1}
+        assert next(it) == [1, 1]
+        it.prefetch_next()
+        assert ready[2].wait(timeout=5)
+        assert next(it) == [2, 2]
+        assert it.state_dict() == {"position": 3}
+        with pytest.raises(StopIteration):
+            next(it)
+    finally:
+        it.stop()
+
+
+def test_backward_prefetch_shutdown_and_error():
+    with pytest.raises(ValueError, match="use_background_prefetcher"):
+        base.VeOmniIter([], prefetch_on_backward=True)
+
+    def batches():
+        yield 1
+        raise RuntimeError("batch failed")
+
+    it = base.VeOmniIter(batches(), use_background_prefetcher=True, prefetch_on_backward=True)
+    try:
+        assert next(it) == 1
+        it.prefetch_next()
+        with pytest.raises(RuntimeError, match="batch failed"):
+            next(it)
+    finally:
+        it.stop()
+
+    it = base.VeOmniIter([1, 2], use_background_prefetcher=True, prefetch_on_backward=True)
+    assert next(it) == 1
+    it.stop(timeout=2)
+    assert not it.iterator.thread.is_alive()
 
 
 def _fake_ps(sp_size: int):

@@ -372,7 +372,7 @@ exclude = [
 ]
 
 [tool.setuptools.package-data]
-veomni = ["**/*.txt"]
+veomni = ["**/*.txt", "data/csrc/*.cpp"]
 
 [tool.patchgen]
 search_root = "veomni/models/transformers"

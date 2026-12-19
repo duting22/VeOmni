@@ -2174,6 +2174,14 @@ class DataloaderConfig:
         default=False,
         metadata={"help": "Whether to use BackgroundPrefetcher for dataloader."},
     )
+    prefetch_on_backward: bool = field(
+        default=False,
+        metadata={"help": "Start background batching for the next step at the first microbatch's backward pass."},
+    )
+    release_shared_memory_gil: bool = field(
+        default=False,
+        metadata={"help": "Release the GIL while unmapping shared worker tensors after pinning on Linux."},
+    )
 
 
 @dataclass

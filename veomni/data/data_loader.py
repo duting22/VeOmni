@@ -45,6 +45,8 @@ logger = logging.get_logger(__name__)
 
 
 def build_dataloader(dataloader_type: str, **kwargs):
+    # The trainer controls when to advance the iterator.
+    kwargs.pop("prefetch_on_backward", None)
     return DATALOADER_REGISTRY[dataloader_type](**kwargs)
 
 
@@ -96,6 +98,7 @@ def build_native_dataloader(
     collate_fn_kwargs: Optional[Dict[str, Any]] = None,
     multiprocessing_context=None,
     save_steps: int = 0,
+    release_shared_memory_gil: bool = False,
 ) -> "DistributedDataloader":
     """Build the native training dataloader.
 
@@ -253,6 +256,11 @@ def build_native_dataloader(
         snapshot_every_n_steps = save_steps
     else:
         snapshot_every_n_steps = 1
+    if release_shared_memory_gil and num_workers > 0 and pin_memory:
+        from .shared_memory_reclaim import wrap_collator
+
+        collate_fn = wrap_collator(collate_fn)
+
     dataloader = DistributedDataloader(
         dataset,
         batch_size=dataloader_batch_size,

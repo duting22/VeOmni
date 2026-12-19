@@ -94,20 +94,33 @@ class BackgroundPrefetcher:
     with GPU computation. Synchronizes dataloader state for correct checkpointing.
     """
 
-    def __init__(self, dataloader, maxsize=1):
+    def __init__(self, dataloader, maxsize=1, *, prefetch_on_backward=False):
         self.dataloader = dataloader
         self.iterator = iter(dataloader)
         self.queue = queue.Queue(maxsize=maxsize)
         self.stop_event = threading.Event()
+        self._request = threading.Event() if prefetch_on_backward else None
+        self._requested = False
         self.original_state_dict = getattr(dataloader, "state_dict", None)
         self.current_state = None
         self.thread = threading.Thread(target=self._worker)
         self.thread.daemon = True
         self.thread.start()
 
+    def prefetch_next(self) -> None:
+        # Only the consumer touches _requested. Multiple microbatches share one request.
+        if self._request is not None and not self._requested:
+            self._requested = True
+            self._request.set()
+
     def _worker(self):
         try:
             while not self.stop_event.is_set():
+                if self._request is not None:
+                    self._request.wait()
+                    self._request.clear()
+                    if self.stop_event.is_set():
+                        break
                 try:
                     item = next(self.iterator)
                 except StopIteration:
@@ -126,7 +139,10 @@ class BackgroundPrefetcher:
         return self
 
     def __next__(self):
+        # Bootstrap the first step and allow consumers that skip backward to make progress.
+        self.prefetch_next()
         res = self.queue.get()
+        self._requested = False
         if isinstance(res, tuple) and len(res) == 2:
             item, state = res
             if item is StopIteration:
@@ -151,6 +167,8 @@ class BackgroundPrefetcher:
 
     def stop(self, timeout: float = 5.0):
         self.stop_event.set()
+        if self._request is not None:
+            self._request.set()
         try:
             while not self.queue.empty():
                 self.queue.get_nowait()
@@ -167,13 +185,28 @@ class VeOmniIter:
     A unified iterator wrapper that handles both standard iteration and background prefetching.
     """
 
-    def __init__(self, dataloader, use_background_prefetcher: bool = False, maxsize: int = 1):
+    def __init__(
+        self,
+        dataloader,
+        use_background_prefetcher: bool = False,
+        maxsize: int = 1,
+        *,
+        prefetch_on_backward: bool = False,
+    ):
+        if prefetch_on_backward and not use_background_prefetcher:
+            raise ValueError("prefetch_on_backward requires data.dataloader.use_background_prefetcher=true")
         self.dataloader = dataloader
         self.use_background_prefetcher = use_background_prefetcher
         if use_background_prefetcher:
-            self.iterator = BackgroundPrefetcher(dataloader, maxsize=maxsize)
+            self.iterator = BackgroundPrefetcher(
+                dataloader, maxsize=maxsize, prefetch_on_backward=prefetch_on_backward
+            )
         else:
             self.iterator = iter(dataloader)
+
+    def prefetch_next(self) -> None:
+        if self.use_background_prefetcher:
+            self.iterator.prefetch_next()
 
     def __iter__(self):
         return self
@@ -481,6 +514,14 @@ class BaseTrainer(Stateful, ABC):
             **dataloader_kwargs,
         )
 
+    def _build_data_iterator(self) -> VeOmniIter:
+        config = self.args.data.dataloader
+        return VeOmniIter(
+            self.train_dataloader,
+            use_background_prefetcher=config.use_background_prefetcher,
+            prefetch_on_backward=config.prefetch_on_backward,
+        )
+
     def _build_training_context(self, model) -> None:
         """Build fwd/bwd contexts from this model's offload config.
 
@@ -700,6 +741,8 @@ class BaseTrainer(Stateful, ABC):
                 self.model_bwd_context,
                 set_batch_invariant_mode(self.args.train.enable_batch_invariant_mode),
             ):
+                if isinstance(getattr(self, "data_iterator", None), VeOmniIter):
+                    self.data_iterator.prefetch_next()
                 loss.backward()
 
             del micro_batch
@@ -814,9 +857,7 @@ class BaseTrainer(Stateful, ABC):
             self.on_epoch_begin()
 
             # Create a batch generator
-            self.data_iterator = VeOmniIter(
-                self.train_dataloader, use_background_prefetcher=args.data.dataloader.use_background_prefetcher
-            )
+            self.data_iterator = self._build_data_iterator()
 
             for _ in range(self.start_step, args.train_steps):
                 try:

@@ -450,6 +450,8 @@ group or learning rate is therefore a recipe choice beyond the reference, not a 
 | pin_memory | `bool` | `True` | Whether to pin memory for the dataloader. |
 | worker_num_threads | `Optional[int]` | `None` | Number of PyTorch threads used by each DataLoader worker. |
 | use_background_prefetcher | `bool` | `False` | Enable background prefetching around the DataLoader. |
+| prefetch_on_backward | `bool` | `False` | In text and VLM training with `use_background_prefetcher=true`, prepare the first step on demand. Start assembling the next step on CPU just before the first microbatch's backward pass. Each step triggers one request regardless of gradient accumulation. DataLoader workers still use `prefetch_factor`. |
+| release_shared_memory_gil | `bool` | `False` | Let the training thread run while the pinning thread unmaps shared worker tensors. Requires the native DataLoader on Linux, file descriptor sharing, an accelerator, `num_workers > 0` and `pin_memory=true`. The first enabled loader builds a cached CPU extension with Ninja and the C++ compiler for the installed PyTorch version. If loading fails, a warning is logged and normal pinning continues. |
 
 ### TrainingArguments
 

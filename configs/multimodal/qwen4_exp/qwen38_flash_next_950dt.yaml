@@ -44,6 +44,9 @@ model:
     state_offload: cpu
     state_offload_device_memory_fraction: 0.15
     state_offload_pin_memory: true
+    # Aim to prefetch 20% of each rank's CPU-offloaded AdamW moments (by size)
+    # during the last microbatch's ViT backward pass, within the HBM budget.
+    state_offload_prefetch_fraction: 0.2
   accelerator:
     init_device: meta
     dp_shard_size: 32
@@ -95,6 +98,7 @@ data:
     release_shared_memory_gil: true
 
 train:
+  sync_each_train_step: false
   freeze_vit: false
   freeze_ple_table: true
   frozen_ple_table_bf16: true

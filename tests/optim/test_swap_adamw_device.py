@@ -40,11 +40,74 @@ import torch.nn as nn
 from torch.distributed.device_mesh import init_device_mesh
 from torch.distributed.tensor import DTensor, Shard
 
+from veomni.optim.adamw_overlap import AdamWOverlap
 from veomni.optim.swap_adamw import SwapAdamW
 from veomni.utils.device import FUSED_ADAMW_DEVICE_TYPES, STREAM_DEVICE_TYPES, get_device_type
 
 
 pytestmark = pytest.mark.skipif(get_device_type() == "cpu", reason="accelerator backend required")
+
+
+@pytest.mark.skipif(get_device_type() not in STREAM_DEVICE_TYPES, reason="requires copy streams")
+def test_overlap_order_clipping_and_moments(monkeypatch):
+    device = get_device_type()
+    torch.manual_seed(47)
+    layers = nn.ModuleList(nn.Linear(8, 8, bias=False, device=device) for _ in range(3))
+    dense = nn.Parameter(torch.randn(8, 8, device=device))
+    params = [dense, *layers.parameters()]
+    reference = [nn.Parameter(p.detach().clone()) for p in params]
+    ref = SwapAdamW(reference, lr=0.01)
+    plain = SwapAdamW([dense], lr=0.01, device_memory_fraction=0.5)
+    ep = SwapAdamW(list(reversed(params[1:])), lr=0.01)
+    size = plain._param_bytes[dense]
+    # At most two of four state blocks can fit. Prefetch only the first.
+    monkeypatch.setattr(plain, "_device_free_bytes", lambda: 4 * size)
+    engine = AdamWOverlap({"non_extra_parallel": plain, "ep": ep}, layers, 0.25)
+    assert [b.layer for b in engine.blocks] == [-1, 0, 1, 2]
+
+    class Vision(nn.Module):
+        def forward(self, hidden_states):
+            return SimpleNamespace(pooler_output=hidden_states * 2)
+
+    vision = Vision()
+    try:
+        for step in range(3):
+            for i, (p, q) in enumerate(zip(params, reference)):
+                if step == 1 and i == 2:
+                    continue
+                p.grad = torch.randn_like(p)
+                q.grad = p.grad.clone()
+            with engine.arm_vision(vision):
+                x = torch.ones(1, device=device, requires_grad=True)
+                vision(hidden_states=x).pooler_output.sum().backward()
+                assert engine._copies is None
+                if step != 1:
+                    vision(x).pooler_output.sum().backward()
+                    engine._copies.result()
+                    assert engine._resident == size
+            engine.before_clip()
+            torch.nn.utils.clip_grad_norm_(params, 0.5)
+            torch.nn.utils.clip_grad_norm_(reference, 0.5)
+            engine.step_and_zero_grad()
+            for opt in (plain, ep):
+                opt.param_groups[0]["lr"] *= 0.5
+            ref.step()
+            ref.zero_grad()
+            ref.param_groups[0]["lr"] *= 0.5
+            for i in range(len(layers)):
+                engine.wait_layer(i)
+                torch.testing.assert_close(layers[i].weight, reference[i + 1], rtol=0, atol=0)
+            engine.finish()
+            assert engine._resident == 0
+            for p, q in zip(params, reference):
+                opt = plain if p is dense else ep
+                assert p.grad is None and opt.state[p]["step"] == ref.state[q]["step"]
+                torch.testing.assert_close(p, q, rtol=0, atol=0)
+                for key, moment in opt._host_states[p].items():
+                    torch.testing.assert_close(moment, ref._host_states[q][key], rtol=0, atol=0)
+                    assert opt._device_states[p][key].untyped_storage().nbytes() == 0
+    finally:
+        engine.close()
 
 
 def test_matches_torch_adamw_step_by_step_on_accelerator():

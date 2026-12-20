@@ -13,6 +13,7 @@
 # limitations under the License.
 
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from typing import Any, Dict, List, Optional
 
@@ -137,6 +138,18 @@ class VeOmniVLMArguments(VeOmniArguments):
 
 class VLMModelRuntime(VeOmniModelRuntime):
     """A VLM: encoder-aware build, tower freezing, and a separate ViT learning rate."""
+
+    adamw_overlap = None
+
+    def save_dcp(self, state):
+        if self.adamw_overlap is not None:
+            self.adamw_overlap.finish()
+        return super().save_dcp(state)
+
+    def save_hf_or_lora(self, state, stage="step_end"):
+        if self.adamw_overlap is not None:
+            self.adamw_overlap.finish()
+        return super().save_hf_or_lora(state, stage=stage)
 
     def _build_model(self):
         args: VLMMModelArguments = self.args
@@ -343,6 +356,21 @@ class VLMTrainer:
         self.base._build_lr_scheduler()
         self.base._build_training_context(self.base.model)
         self.base._init_callbacks()
+        fraction = args.model.optimizer.state_offload_prefetch_fraction
+        if fraction:
+            from ..optim.adamw_overlap import AdamWOverlap
+
+            runtime = self.base.model
+            model = runtime.unwrapped_module
+            if getattr(model.config, "model_type", None) != "qwen4_exp" or runtime.parallel_state.dp_mode != "fsdp2":
+                raise ValueError("AdamW state prefetch requires Qwen4-Exp VLM training with FSDP2.")
+            if args.train.sync_each_train_step:
+                logger.warning_rank0(
+                    "Set train.sync_each_train_step=false to allow expert updates during vision forward."
+                )
+            layers = model.model.language_model.layers
+            runtime.adamw_overlap = AdamWOverlap(getattr(runtime.optimizer, "optimizers_dict", {}), layers, fraction)
+            runtime.adamw_overlap.install_fsdp_guards(model, layers)
 
     def _build_model_runtime(self) -> VLMModelRuntime:
         """Build (and own) this job's VLM. Override to swap in another runtime."""
@@ -431,6 +459,7 @@ class VLMTrainer:
         self.base.micro_batches_token_len = count_loss_token(micro_batches)
         self.base.global_micro_batches_token_len = reduce_global_loss_token(self.base.micro_batches_token_len)
         num_micro_steps = len(micro_batches)
+        overlap = getattr(self.base.model, "adamw_overlap", None)
         # forward and backward pass with gradient_accumulationsteps
         for micro_step, micro_batch in enumerate(micro_batches):
             mark_compile_step_begin(getattr(self.base.model, "_veomni_compile_uses_cuda_graphs", False))
@@ -441,7 +470,11 @@ class VLMTrainer:
             aux_metrics: Dict[str, torch.Tensor]
             # token num for fixed_ce_loss in postforward
             self.base.micro_batch_token_len = count_loss_token(micro_batch)
-            loss, loss_dict, aux_metrics = self.base.forward_backward_step(micro_batch)
+            vision_hook = nullcontext()
+            if overlap is not None and micro_step == num_micro_steps - 1:
+                vision_hook = overlap.arm_vision(self.base.model.unwrapped_module.model.visual)
+            with vision_hook:
+                loss, loss_dict, aux_metrics = self.base.forward_backward_step(micro_batch)
 
             total_loss += loss.item()
             for k, v in loss_dict.items():
@@ -450,12 +483,18 @@ class VLMTrainer:
                 total_aux_metrics[k] += v.item()
 
         # Gradient clipping (reads FSDP/EP groups from this model's ParallelState)
+        if overlap is not None:
+            overlap.before_clip()
         grad_norm = self.base.model.clip_grad_norm()
 
         # Optimizer and scheduler step
-        self.base.model.optimizer.step()
-        self.base.model.lr_scheduler.step()
-        self.base.model.optimizer.zero_grad()
+        if overlap is None:
+            self.base.model.optimizer.step()
+            self.base.model.lr_scheduler.step()
+            self.base.model.optimizer.zero_grad()
+        else:
+            overlap.step_and_zero_grad()
+            self.base.model.lr_scheduler.step()
 
         self.on_step_end(
             loss=total_loss,
@@ -465,6 +504,13 @@ class VLMTrainer:
         )
 
     def train(self):
+        try:
+            return self._train()
+        finally:
+            if self.base.model.adamw_overlap is not None:
+                self.base.model.adamw_overlap.close()
+
+    def _train(self):
         args: VeOmniVLMArguments = self.base.args
         self.on_train_begin()
         logger.info(
@@ -492,6 +538,8 @@ class VLMTrainer:
                     logger.info(f"epoch:{epoch} Dataloader finished with drop_last {args.data.dataloader.drop_last}")
                     break
 
+            if self.base.model.adamw_overlap is not None:
+                self.base.model.adamw_overlap.finish()
             self.on_epoch_end()
 
             self.base.start_step = 0

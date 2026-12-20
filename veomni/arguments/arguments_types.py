@@ -167,6 +167,16 @@ class OptimizerConfig:
             )
         },
     )
+    state_offload_prefetch_fraction: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Target fraction of each rank's CPU-offloaded AdamW moments (by bytes) to prefetch during "
+                "the last microbatch's vision backward pass. Range [0, 1]. Zero disables prefetching. "
+                "The device memory budget limits how much can be prefetched."
+            )
+        },
+    )
     state_offload_pin_memory: bool = field(
         default=True,
         metadata={
@@ -286,6 +296,11 @@ class OptimizerConfig:
         # back to the stock path in the builder.
         if self.state_offload not in ("none", "cpu"):
             raise ValueError(f"model.optimizer.state_offload must be 'none' or 'cpu', got {self.state_offload!r}")
+        self.state_offload_prefetch_fraction = float(self.state_offload_prefetch_fraction)
+        if not 0.0 <= self.state_offload_prefetch_fraction <= 1.0:
+            raise ValueError("model.optimizer.state_offload_prefetch_fraction must be in [0, 1].")
+        if self.state_offload_prefetch_fraction and (self.state_offload != "cpu" or not self.state_offload_pin_memory):
+            raise ValueError("AdamW state prefetch requires state_offload='cpu' and state_offload_pin_memory=true.")
         if self.state_offload == "cpu":
             if self.type == "adamw":
                 # YAML resolves an exponent literal without a decimal point

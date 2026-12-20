@@ -855,6 +855,55 @@ def test_async_save_snapshots_state_before_later_steps(cpu_mesh, tmp_path):
             assert not torch.equal(snapshot[src_param][key], opt._host_states[src_param][key])
 
 
+def test_adamw_prefetch_config():
+    from veomni.arguments.arguments_types import OptimizerConfig
+
+    assert OptimizerConfig().state_offload_prefetch_fraction == 0.0
+    for fraction in (-0.1, float("nan"), 1.01):
+        with pytest.raises(ValueError, match="state_offload_prefetch_fraction"):
+            OptimizerConfig(state_offload="cpu", state_offload_prefetch_fraction=fraction)
+    for kwargs in ({}, {"state_offload": "cpu", "state_offload_pin_memory": False}):
+        with pytest.raises(ValueError, match="prefetch requires"):
+            OptimizerConfig(state_offload_prefetch_fraction=0.5, **kwargs)
+    assert (
+        OptimizerConfig(state_offload="cpu", state_offload_prefetch_fraction=1.0).state_offload_prefetch_fraction == 1
+    )
+
+
+def test_overlap_waits_before_explicit_fsdp_prefetch():
+    from concurrent.futures import Future
+    from types import SimpleNamespace
+
+    from veomni.optim.adamw_overlap import AdamWOverlap
+
+    order = []
+
+    class Block(nn.Identity):
+        def __init__(self):
+            super().__init__()
+            self._fsdp_modules = [self]
+            self._states_to_forward_prefetch = []
+
+        def _get_fsdp_state(self):
+            return self
+
+    vision, first, second = Block(), Block(), Block()
+    vision._states_to_forward_prefetch = [first]
+    first._states_to_forward_prefetch = [second]
+    vision.register_forward_pre_hook(lambda *_: order.append("prefetch 0"))
+    first.register_forward_pre_hook(lambda *_: order.append("prefetch 1"))
+    engine = AdamWOverlap.__new__(AdamWOverlap)
+    engine._handles = []
+    engine._gates = {0: Future(), 1: Future()}
+    for i, gate in engine._gates.items():
+        gate.set_result(SimpleNamespace(synchronize=lambda i=i: order.append(f"update {i}")))
+    model = nn.Sequential(vision, first, second)
+    engine.install_fsdp_guards(model, nn.ModuleList([first, second]))
+    model(torch.ones(1))
+    assert order == ["update 0", "prefetch 0", "update 1", "prefetch 1"]
+    assert not engine._gates
+
+
 def test_build_optimizer_routes_state_offload_to_swap_adamw():
     """``state_offload='cpu'`` is a placement flag, not a separate optimizer type."""
     from veomni.arguments.arguments_types import OptimizerConfig

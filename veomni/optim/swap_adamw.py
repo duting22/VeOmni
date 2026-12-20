@@ -493,7 +493,7 @@ class SwapAdamW(Optimizer):
                 local_shard.untyped_storage().resize_(0)
         self._pending_free.clear()
 
-    def _swap_in_param(self, p: Tensor) -> None:
+    def _copy_in_param(self, p: Tensor) -> None:
         """Copy ``p``'s states from host to device (caller owns the stream context)."""
         host_state = self._host_states[p]
         for key, host_tensor in host_state.items():
@@ -501,17 +501,23 @@ class SwapAdamW(Optimizer):
             if _storage_nbytes(local_shard) == 0:
                 local_shard.untyped_storage().resize_(host_tensor.numel() * host_tensor.element_size())
             local_shard.copy_(host_tensor, non_blocking=self._use_streams)
+
+    def _swap_in_param(self, p: Tensor) -> None:
+        self._copy_in_param(p)
         if self._use_streams:
             self._swap_in_events[p] = get_current_stream().record_event()
 
-    def _swap_out_param(self, p: Tensor) -> None:
-        """Queue a device->host copy and defer the storage free (caller owns the stream)."""
+    def _copy_out_param(self, p: Tensor) -> None:
+        """Queue a device->host copy. The caller keeps storage alive until completion."""
         for key, host_tensor in self._host_states[p].items():
             local_shard = self._device_states[p][key]
             if _storage_nbytes(local_shard) == 0:
                 continue
             host_tensor.copy_(local_shard, non_blocking=self._use_streams)
-            self._pending_free.append(local_shard)
+
+    def _swap_out_param(self, p: Tensor) -> None:
+        self._copy_out_param(p)
+        self._pending_free.extend(self._device_states[p].values())
 
     def _swap_out_param_on_out_stream(self, p: Tensor) -> None:
         """Swap ``p`` back to host on the out stream, after the compute stream is done."""

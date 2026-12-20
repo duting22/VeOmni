@@ -390,6 +390,47 @@ states in host buffers — pinned by default, pageable when `state_offload_pin_m
 is `false` or a pinned allocation fails — and streams them to the device in
 batches, lowering peak device memory.
 
+#### Overlapping AdamW transfers with vision work
+
+For Qwen4-Exp VLM training with FSDP2, expert parallelism and frozen PLE
+tables, enable CPU offload with `state_offload_pin_memory: true` and set
+`state_offload_prefetch_fraction` to a value in `(0, 1]`. The default
+(`0.0`) keeps the standard optimizer schedule.
+
+```yaml
+model:
+  optimizer:
+    type: adamw
+    state_offload: cpu
+    state_offload_pin_memory: true
+    state_offload_prefetch_fraction: 0.2
+    state_offload_device_memory_fraction: 0.15
+train:
+  freeze_ple_table: true
+  sync_each_train_step: false
+```
+
+**Prefetch size.** The two fractions use different totals. In this example,
+a rank with 32 GiB of AdamW moments across expert and non-expert parameters
+targets 20% of 32 GiB, or 6.4 GiB. With 40 GiB of free device memory,
+`state_offload_device_memory_fraction` allows 15% of 40 GiB, or 6 GiB.
+The optimizer prefetches whole blocks up to 6 GiB, starting with non-expert
+parameters. After backward, it recalculates the budget and can load more
+blocks up to the target. The update window must accommodate at least the
+largest block, even if the target is smaller.
+
+**Update timing.** Prefetching starts when gradients reach the vision output
+in the last microbatch. If no vision gradient arrives, transfers start just
+before global gradient clipping. AdamW uses the clipped gradients and the
+current step's learning rates. Each block writes its moments back to the
+CPU as soon as its update completes.
+
+With `train.sync_each_train_step: false`, the next step can start once all
+non-expert weights are updated. Expert updates run in decoder order and can
+overlap the next vision forward pass. FSDP waits for each layer's weights
+before gathering them. Checkpoint saves and epoch boundaries wait for all
+updates and transfers to finish.
+
 Muon-specific hyperparameters live under `model.optimizer.muon_*` (e.g. `muon_lr`, `muon_momentum`, `muon_adjust_lr_fn`); `lr` / `weight_decay` / `betas` continue to drive the AdamW sibling group.
 
 Muon-specific knobs (only consulted when `optimizer.type == "muon"`):

@@ -69,6 +69,10 @@ model:
       enable_async_activation: true
       activation_offload_prefetch: attention_grad
       activation_offload_host_cache_limit_gb: 0
+      # Register local 4 KiB CPU pages on demand when large blocks run low.
+      # At the maximum packed length, 32 GiB per rank covers all 47 buffers (640 MiB each).
+      # Set to 0 to disable registration.
+      activation_offload_registered_limit_gb: 32
 
 data:
   data_type: conversation

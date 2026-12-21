@@ -904,19 +904,23 @@ implementations also differ. These timings measure collective latency, not model
 | enable_async_activation | `bool` | `False` | Enable async activation offload via stream-based D2H/H2D. Mutually exclusive with `enable_activation`. |
 | activation_offload_prefetch | `str` | `"unpack"` | Prefetch the preceding input when unpacking the current input (`unpack`) or when the attention output receives its gradient (`attention_grad`). The latter requires model support and non-reentrant full-block checkpointing on the selected blocks. |
 | activation_offload_modules | `List[str]` | `[]` | Optional module name patterns for async offload. An empty list uses `model._no_split_modules` in `unpack` mode or the model's eligible blocks in `attention_grad` mode. Supports segment-aware glob (`model.layers.*` matches direct children only) and `{*}` for sequential groups (`model.layers.{*}`). |
-| activation_offload_host_cache_limit_gb | `float` | `4.0` | Idle-cache cap of **one** host-buffer pool, in GB. The trainer applies offload once with this limit, so it is the cap for that call. Each extra `apply_async_activation_offload` given only this limit gets its own pool (caps add); pass the same `host_buffer_pool` to share one cap. Bounds the idle cache only — in-flight offloads may temporarily exceed it. Set to `0` to disable reuse. |
+| activation_offload_host_cache_limit_gb | `float` | `4.0` | Maximum GiB of idle native buffers per pool. In-flight offloads can use more. Set to `0` to disable VeOmni's native buffer cache. |
+| activation_offload_registered_limit_gb | `float` | `0.0` | Ascend 950 async offload only. Cap the total GiB of active and idle [registered CPU pages](../key_features/async_activate_offload.md#registered-cpu-pages-on-ascend-950) per pool. A positive limit enables allocation on demand when the local socket lacks large free blocks. Independent of the native cache. |
 
 SeedOmni (`OmniTrainer`) applies async activation offload per module, from each
 module's merged accelerator, under either `fsdp_scope`. Each module gets its own
-pool, so `activation_offload_host_cache_limit_gb` caps each module and the caps
+pool, so both host memory limits apply per module and the caps
 add. A module with no `_no_split_modules` (or none matching the patterns) fails
 closed; give it a per-module `offload_config.enable_async_activation: false`.
 
 Async activation offload is enabled for CUDA/NPU tensors only; CPU tensors pass
 through unchanged. Only private, dense, contiguous activations are swapped so
-shared-storage views are never resized. Host buffers are pooled, keyed by shape,
-stride, and dtype, and evicted by least-recently-used layout to enforce the
-pool's `max_cached_bytes`. Passing `host_cache_limit_bytes` (the trainer path)
+shared-storage views are never resized. The native cache normally keys buffers
+by shape, stride, and dtype. On Ascend 950 with registration enabled,
+dynamic packing and `attention_grad`, both buffer types use the packed
+token capacity per sequence-parallel rank. Transfers use the actual length.
+The native cache evicts the least recently used layout to enforce the
+pool's `max_cached_bytes`. Passing `host_cache_limit_bytes` directly
 builds one pool of that size for that `apply_async_activation_offload` call.
 A caller that applies more than once may pass the same `host_buffer_pool` so
 several schedules share the cap, or omit it so each call owns a pool and the

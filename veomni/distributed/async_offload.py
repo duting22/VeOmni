@@ -82,12 +82,29 @@ def base_check_fn(tensor) -> bool:
 
 
 class PinnedBufferPool:
-    """Reuse host buffers with a bounded, layout-level LRU cache."""
+    """Reuse native buffers via an idle LRU and optionally bound NPU registrations separately."""
 
-    def __init__(self, max_cached_bytes: int = _DEFAULT_HOST_CACHE_LIMIT_BYTES):
+    def __init__(
+        self,
+        max_cached_bytes: int = _DEFAULT_HOST_CACHE_LIMIT_BYTES,
+        *,
+        max_registered_bytes: int = 0,
+        max_local_tokens: Optional[int] = None,
+    ):
         if max_cached_bytes < 0:
             raise ValueError(f"max_cached_bytes must be non-negative, got {max_cached_bytes}.")
+        if max_registered_bytes < 0:
+            raise ValueError(f"max_registered_bytes must be non-negative, got {max_registered_bytes}.")
+        if max_local_tokens is not None and max_local_tokens <= 0:
+            raise ValueError(f"max_local_tokens must be positive, got {max_local_tokens}.")
 
+        self._registered = None
+        if max_registered_bytes and IS_NPU_AVAILABLE:
+            from .npu_activation import RegisteredActivationPool
+
+            self._registered = RegisteredActivationPool.create(max_registered_bytes)
+
+        self._max_local_tokens = max_local_tokens if self._registered is not None else None
         self.max_cached_bytes = int(max_cached_bytes)
         self._free_buffers = OrderedDict()
         self._cached_bytes = 0
@@ -109,8 +126,36 @@ class PinnedBufferPool:
         return (tuple(tensor.shape), tuple(tensor.stride()), tensor.dtype)
 
     def acquire(self, tensor):
+        capacity = self._max_local_tokens
+        if (
+            capacity is not None
+            and tensor.device.type == "npu"
+            and tensor.ndim == 3
+            and tensor.size(0) == 1
+            and tensor.is_contiguous()
+        ):
+            # Packed checkpoint inputs share a storage layout across microbatches.
+            # A single oversized sample must never grow the pool or be truncated.
+            if tensor.size(1) > capacity:
+                return self._allocate(tensor, self._key(tensor)), None
+            width = tensor.size(2)
+            key = ((1, capacity, width), (capacity * width, width, 1), tensor.dtype)
+            buffer = self._acquire(tensor, key)
+            # Keep the registered tensor (and its ACL finalizer) alive. Only the
+            # logical tensor metadata changes, so DMA copies the actual input.
+            buffer.as_strided_(tensor.shape, tensor.stride())
+            return buffer, key
+
         key = self._key(tensor)
+        return self._acquire(tensor, key), key
+
+    def _acquire(self, tensor, key):
         with self._lock:
+            if self._registered is not None and tensor.device.type == "npu":
+                buffer = self._registered.acquire(tensor, key)
+                if buffer is not None:
+                    return buffer
+
             free_buffers = self._free_buffers.get(key)
             if free_buffers:
                 buffer = free_buffers.pop()
@@ -120,40 +165,39 @@ class PinnedBufferPool:
                 else:
                     del self._free_buffers[key]
                 self.reuses += 1
-                return buffer, key
+                return buffer
+        return self._allocate(tensor, key)
 
+    def _allocate(self, tensor, key):
+        shape, stride, dtype = key
         pin_memory = _is_active_accelerator_tensor(tensor)
         try:
-            buffer = torch.empty_strided(
-                tensor.shape,
-                tensor.stride(),
-                dtype=tensor.dtype,
-                device="cpu",
-                pin_memory=pin_memory,
-            )
+            buffer = torch.empty_strided(shape, stride, dtype=dtype, device="cpu", pin_memory=pin_memory)
         except RuntimeError:
             if not pin_memory:
                 raise
             logger.warning_rank0(
                 "Pinned host allocation for async activation offload failed; falling back to pageable host memory."
             )
-            buffer = torch.empty_strided(
-                tensor.shape,
-                tensor.stride(),
-                dtype=tensor.dtype,
-                device="cpu",
-                pin_memory=False,
-            )
+            buffer = torch.empty_strided(shape, stride, dtype=dtype, device="cpu", pin_memory=False)
         with self._lock:
             self.allocations += 1
-        return buffer, key
+        return buffer
 
     def release(self, buffer, key):
         if buffer is None:
             return
 
-        buffer_nbytes = buffer.numel() * buffer.element_size()
         with self._lock:
+            if key is None:
+                self.drops += 1
+                return
+            if self._registered is not None and self._registered.release(buffer, key):
+                return
+            # Idle native buffers are charged at full capacity, including the unused tail.
+            if self._max_local_tokens is not None and self.max_cached_bytes:
+                buffer.as_strided_(key[0], key[1])
+            buffer_nbytes = buffer.numel() * buffer.element_size()
             if self.max_cached_bytes == 0 or buffer_nbytes > self.max_cached_bytes:
                 self.drops += 1
                 return

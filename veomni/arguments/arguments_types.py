@@ -831,11 +831,11 @@ class OffloadConfig:
         default=4.0,
         metadata={
             "help": (
-                "Maximum GB of free host buffers retained between steps by one host-buffer "
+                "Maximum GB of free native host buffers retained between steps by one host-buffer "
                 "pool. Each `apply_async_activation_offload` call given only this limit owns "
                 "a pool of this size; pass the same `host_buffer_pool` to share one budget "
                 "across calls. Bounds the idle cache only; in-flight offloads may temporarily "
-                "use more. Set to 0 to disable reuse."
+                "use more. Set to 0 to disable native buffer reuse."
             )
         },
     )
@@ -850,6 +850,15 @@ class OffloadConfig:
             )
         },
     )
+    activation_offload_registered_limit_gb: float = field(
+        default=0.0,
+        metadata={
+            "help": (
+                "Ascend 950: maximum GiB per pool for reusable, registered CPU pages when the local "
+                "socket lacks large free blocks. Counts active and idle buffers. Set to 0 to disable."
+            )
+        },
+    )
 
     def __post_init__(self):
         if self.enable_activation and self.enable_async_activation:
@@ -859,18 +868,14 @@ class OffloadConfig:
             )
         if self.activation_offload_prefetch == "attention_grad" and not self.enable_async_activation:
             raise ValueError("attention_grad prefetch requires enable_async_activation=true.")
-        if not math.isfinite(self.activation_offload_host_cache_limit_gb) or (
-            self.activation_offload_host_cache_limit_gb < 0
-        ):
-            raise ValueError(
-                "activation_offload_host_cache_limit_gb must be a finite non-negative value, "
-                f"got {self.activation_offload_host_cache_limit_gb}."
-            )
-        if self.activation_offload_host_cache_limit_gb > _MAX_HOST_CACHE_LIMIT_GB:
-            raise ValueError(
-                "activation_offload_host_cache_limit_gb is too large to convert to bytes: "
-                f"got {self.activation_offload_host_cache_limit_gb}, maximum {_MAX_HOST_CACHE_LIMIT_GB}."
-            )
+        for name in ("activation_offload_host_cache_limit_gb", "activation_offload_registered_limit_gb"):
+            limit = getattr(self, name)
+            if not math.isfinite(limit) or limit < 0:
+                raise ValueError(f"{name} must be a finite non-negative value, got {limit}.")
+            if limit > _MAX_HOST_CACHE_LIMIT_GB:
+                raise ValueError(
+                    f"{name} is too large to convert to bytes: got {limit}, maximum {_MAX_HOST_CACHE_LIMIT_GB}."
+                )
 
 
 @dataclass
@@ -1289,6 +1294,7 @@ class TrainingArguments:
             )
 
         self._train_steps = -1
+        self.max_packed_tokens: Optional[int] = None
         self.local_rank = int(os.getenv("LOCAL_RANK", 0))
         self.global_rank = int(os.getenv("RANK", 0))
         self.world_size = int(os.getenv("WORLD_SIZE", 1))
@@ -2306,6 +2312,13 @@ class VeOmniArguments:
 
     def __post_init__(self):
         self.train._derive_batch_config(self.model.accelerator)
+
+        # Match the dataloader's physical token budget before sequence parallel slicing.
+        if self.train.dyn_bsz and self.data.max_seq_len:
+            tokens = self.train.micro_batch_size * self.data.max_seq_len
+            if self.train.dyn_bsz_count_mode == "effective" and not self.train.pad_to_length:
+                tokens = math.ceil(tokens * self.train.dyn_bsz_physical_overflow_ratio)
+            self.train.max_packed_tokens = tokens
 
         if self.train.pad_to_length:
             if not self.train.dyn_bsz:

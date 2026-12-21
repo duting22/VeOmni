@@ -351,17 +351,25 @@ class VeOmniModelRuntime:
         """
         offload_config = self.args.accelerator.offload_config
         if offload_config.enable_async_activation:
-            from ..distributed.async_offload import apply_async_activation_offload
+            from ..distributed.async_offload import PinnedBufferPool, apply_async_activation_offload
 
             attention_grad = offload_config.activation_offload_prefetch == "attention_grad"
+            max_local_tokens = None
             if attention_grad:
                 gc = self.args.accelerator.gradient_checkpointing
                 if not gc.enable or gc.enable_reentrant:
                     raise ValueError("attention_grad prefetch requires non-reentrant gradient checkpointing.")
+                if offload_config.activation_offload_registered_limit_gb and self.train_args.max_packed_tokens:
+                    sp_size = self.parallel_state.sp_size
+                    max_local_tokens = (self.train_args.max_packed_tokens + sp_size - 1) // sp_size
             apply_async_activation_offload(
                 self.model,
                 offload_config.activation_offload_modules,
-                host_cache_limit_bytes=int(offload_config.activation_offload_host_cache_limit_gb * 1024**3),
+                host_buffer_pool=PinnedBufferPool(
+                    max_cached_bytes=int(offload_config.activation_offload_host_cache_limit_gb * 1024**3),
+                    max_registered_bytes=int(offload_config.activation_offload_registered_limit_gb * 1024**3),
+                    max_local_tokens=max_local_tokens,
+                ),
                 attention_grad=attention_grad,
             )
 

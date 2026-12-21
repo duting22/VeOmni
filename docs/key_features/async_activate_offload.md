@@ -153,6 +153,8 @@ full-block checkpointing. Other blocks can use selective recomputation.
 | --- | --- | --- | --- |
 | `model.accelerator.offload_config.enable_async_activation` | bool | `False` | Enable async activation offload |
 | `model.accelerator.offload_config.activation_offload_prefetch` | str | `unpack` | Trigger prefetch on input unpack or on the attention output gradient (`attention_grad`). |
+| `model.accelerator.offload_config.activation_offload_host_cache_limit_gb` | float | `4.0` | Limit idle native buffers per pool in GiB. |
+| `model.accelerator.offload_config.activation_offload_registered_limit_gb` | float | `0.0` | Limit active and idle registered CPU pages per pool in GiB on Ascend 950. Zero disables registration. |
 | `model.accelerator.offload_config.enable_activation` | bool | `False` | Enable synchronous activation offload (legacy) |
 | `model.accelerator.offload_config.activation_gpu_limit` | float | `0.0` | GPU memory limit (GB) for synchronous offload |
 | `model.accelerator.gradient_checkpointing.enable` | bool | `True` | Recommended for lower activation memory |
@@ -161,6 +163,53 @@ full-block checkpointing. Other blocks can use selective recomputation.
 both raises a configuration error. In async mode, the global forward/backward offload
 contexts become `nullcontext` because transfers are handled per-module via
 `saved_tensors_hooks`.
+
+### Registered CPU pages on Ascend 950
+
+If the local CPU socket has free memory but few contiguous 2 MiB blocks,
+late activation copies can slow down. On Linux with 4 KiB pages, bind each
+worker to CPUs on the socket local to its NPU. The 950DT launcher sets
+`NPU_CPU_AFFINITY_ENABLE=true` and enables `pin_memory_expandable_segments:True`.
+To allow up to 8 GiB of registered buffers per rank for a single model, use
+
+```yaml
+model:
+  accelerator:
+    offload_config:
+      enable_async_activation: true
+      activation_offload_prefetch: attention_grad
+      activation_offload_host_cache_limit_gb: 0
+      activation_offload_registered_limit_gb: 8
+```
+
+With dynamic packing and `attention_grad`, each concurrent checkpoint input
+of shape `[1, tokens, width]` gets a host buffer on first use. Both native
+and registered buffers have room for the largest local microbatch.
+The capacity in tokens is `ceil(micro_batch_size * max_seq_len / sp_size)`,
+where `sp_size = ulysses_size * cp_size`. For unpadded `effective` batching,
+the physical budget also includes `dyn_bsz_physical_overflow_ratio`.
+
+For example, MBS 2, 16,384 tokens per sample, SP 1 and a BF16 width of
+10,240 give 640 MiB per buffer. A 24,576-token microbatch transfers only
+480 MiB each way. Short batches can therefore reserve extra host memory.
+Changing the length within capacity reuses the same allocation decisions
+and registered buffers. With the native idle cache disabled, torch_npu
+handles reuse of freed native allocations. An oversized input gets a
+separate native allocation for its full length. Other layouts and dtypes
+use separate cache entries.
+
+When another buffer is needed, the pool checks the local socket's free
+blocks in Linux `/proc/buddyinfo`. It prefers native pinned memory while
+large blocks cover estimated concurrent demand plus 4 GiB. Otherwise
+it can pin ordinary 4 KiB pages with CANN on a local NUMA node with
+24 GiB of headroom. This estimate assumes an even rank distribution
+across sockets. Placement is best effort.
+
+Registration counts the full page-rounded capacity of both active and
+idle buffers. At 640 MiB each, 8 GiB covers 12 registrations. The pool
+keeps them until teardown, including when the native cache is disabled.
+New requests use native allocation if the budget is exhausted or
+registration is unavailable. Optimizer state allocation is unchanged.
 
 ## Core API
 

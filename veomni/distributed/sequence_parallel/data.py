@@ -208,6 +208,15 @@ class _GatherConcatSP(torch.autograd.Function):
         return None, grad_local, None, None
 
 
+def gather_packed_outputs(local: Tensor, dim: int, lengths: List[int], group: ProcessGroup) -> Tensor:
+    """Gather same-dtype shards with known lengths, padding only for the collective.
+
+    Each rank consumes a different portion of the result, so backward sums the
+    gradients across the group before returning this rank's unpadded slice.
+    """
+    return _GatherConcatSP.apply(group, local, dim, tuple(lengths))
+
+
 def sp_gather_seqs(local: Tensor, dim: int) -> Tuple[Tensor, List[int], int]:
     """Gather the SP group's distinct per-rank sequences into one packed sequence.
 
@@ -250,7 +259,7 @@ def sp_gather_seqs(local: Tensor, dim: int) -> Tuple[Tensor, List[int], int]:
     # boundary, so this is numerically a no-op relative to the non-SP path.
     local = _sp_unify_dtype(local, group, sp_size)
 
-    full = _GatherConcatSP.apply(group, local, dim, tuple(lengths))
+    full = gather_packed_outputs(local, dim, lengths, group)
     return full, lengths, sp_rank
 
 

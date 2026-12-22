@@ -386,8 +386,11 @@ class SequenceParallelCollator(DataCollator):
     # models / pipelines without multimodal metadata — then this is a no-op.
     metadata_collate_func: Optional[MetadataCollateFunc] = None
     preserve_pin_memory: bool = False
+    vision_dp_when_sp: bool = False
 
     def __post_init__(self):
+        if self.vision_dp_when_sp and self.metadata_collate_func is None:
+            raise ValueError("model.vision_dp_when_sp requires Qwen4-Exp vision metadata collation.")
         self.sp_size = get_parallel_state().sp_size
         self.sp_rank = get_parallel_state().sp_rank
         self._cat = _cat_preserving_pin_memory if self.preserve_pin_memory else torch.cat
@@ -433,6 +436,20 @@ class SequenceParallelCollator(DataCollator):
             pad = torch.full(pad_shape, fill_value=pad_value, dtype=feature.dtype, device=feature.device)
             return self._cat((feature, pad), dim=dim)
 
+    def _pad_and_slice(self, key, feature):
+        """Apply the field's SP rule and return the global padding length."""
+        info = self.collate_infos[key]
+        dim = info.pack_dim
+        padding = 0
+        if info.sp_pad_value is not None:
+            length = len(feature) if isinstance(feature, list) else feature.size(dim)
+            feature = self.sp_padding(key, feature, dim=dim, pad_value=info.sp_pad_value, pad_scale=info.sp_pad_scale)
+            padding = (len(feature) if isinstance(feature, list) else feature.size(dim)) - length
+        # Position IDs must remain global until we build the FA metadata.
+        if info.sp_slice and key != "position_ids":
+            feature = self.sp_slice(key, feature, dim=dim)
+        return feature, padding
+
     def __call__(self, batch: Dict[str, Union[torch.Tensor, List[torch.Tensor]]]) -> Dict[str, torch.Tensor]:
         if not self.seq_classification:
             # shift labels
@@ -449,32 +466,16 @@ class SequenceParallelCollator(DataCollator):
         vit_sp_pad: Dict[str, int] = {"pixel_values": 0, "pixel_values_videos": 0}
 
         for key in batch.keys():
-            collate_info: DataCollateInfo = self.collate_infos.get(key, None)
-            if collate_info is None:
+            if key not in self.collate_infos:
                 continue
-            pack_dim = collate_info.pack_dim
-            sp_slice = collate_info.sp_slice
-            sp_pad_value = collate_info.sp_pad_value
-            sp_pad_scale = collate_info.sp_pad_scale
-            if sp_pad_value is not None:
-                # sp padding
-                pre_pad_len = len(batch[key]) if isinstance(batch[key], list) else batch[key].size(pack_dim)
-                batch[key] = self.sp_padding(
-                    key,
-                    batch[key],
-                    dim=pack_dim,
-                    pad_value=sp_pad_value,
-                    pad_scale=sp_pad_scale,
-                )
-                post_pad_len = len(batch[key]) if isinstance(batch[key], list) else batch[key].size(pack_dim)
-                if key in vit_sp_pad:
-                    vit_sp_pad[key] = post_pad_len - pre_pad_len
-                if key == "position_ids":
-                    linear_attn_tail_padding_length += post_pad_len - pre_pad_len
-
-            if sp_slice and key != "position_ids":  # position_ids should be sp sliced after precompute fa kwargs
-                # sp slice
-                batch[key] = self.sp_slice(key, batch[key], dim=pack_dim)
+            if self.vision_dp_when_sp and key in vit_sp_pad:
+                # The metadata hook can slice whole frames directly from the packed input.
+                continue
+            batch[key], padding = self._pad_and_slice(key, batch[key])
+            if key in vit_sp_pad:
+                vit_sp_pad[key] = padding
+            if key == "position_ids":
+                linear_attn_tail_padding_length += padding
 
         add_flash_attention_kwargs_from_position_ids(batch, linear_attn_tail_padding_length)
 
@@ -486,7 +487,15 @@ class SequenceParallelCollator(DataCollator):
         # model-provided hook, which derives ``multimodal_metadata`` (cu_seqlens,
         # window cu_seqlens, …) using its own config — including the sp-pad tail.
         # No-op for text models / third-party pipelines without a hook.
-        if self.metadata_collate_func is not None:
+        if self.vision_dp_when_sp:
+            self.metadata_collate_func(
+                batch,
+                vit_sp_pad,
+                vision_rank=self.sp_rank,
+                vision_size=self.sp_size,
+                vision_fallback=self._pad_and_slice,
+            )
+        elif self.metadata_collate_func is not None:
             self.metadata_collate_func(batch, vit_sp_pad)
 
         return batch
@@ -500,6 +509,7 @@ class MainCollator(DataCollator):
     metadata_collate_func: Optional[MetadataCollateFunc] = None
     preserve_pin_memory: bool = False
     merge_vision_inputs: bool = False
+    vision_dp_when_sp: bool = False
 
     """
     Data collator pipeline with a unified collate info.
@@ -519,6 +529,8 @@ class MainCollator(DataCollator):
             Keep packed and padded outputs pinned when pinned host memory is available.
         merge_vision_inputs:
             Pack image and video patches together for the Qwen4-Exp metadata hook.
+        vision_dp_when_sp:
+            Let the Qwen4-Exp metadata hook select complete visual segments per SP rank.
     """
 
     def __post_init__(self):
@@ -563,6 +575,7 @@ class MainCollator(DataCollator):
                     seq_classification=self.seq_classification,
                     metadata_collate_func=self.metadata_collate_func,
                     preserve_pin_memory=self.preserve_pin_memory,
+                    vision_dp_when_sp=self.vision_dp_when_sp,
                 )
             )
         logger.info_rank0(self.log_collate_infos())

@@ -140,6 +140,7 @@ from veomni.distributed.context_parallel.dsa_cp import all_gather_compressed_row
 from veomni.distributed.moe.comm import all_to_all
 from veomni.distributed.parallel_state import _init_parallel_state, get_parallel_state, use_parallel_state
 from veomni.distributed.sequence_parallel import gather_outputs, slice_input_tensor, sp_pad_and_slice
+from veomni.distributed.sequence_parallel.data import gather_packed_outputs
 from veomni.distributed.sequence_parallel.gdn_exchange import coalesced_gather_aligned
 from veomni.distributed.sequence_parallel.ulysses import gather_heads_scatter_seq, gather_seq_scatter_heads
 from veomni.models.loss_utils import ForCausalLMLoss, load_balancing_loss
@@ -314,7 +315,31 @@ def qwen4_exp_get_position_id(main_func, self, **kwargs):
     return {"position_ids": position_ids, "rope_deltas": rope_deltas}
 
 
-def qwen4_exp_collate_metadata(batch, sp_pad):
+def _qwen4_exp_vision_partition(grid, offsets, rank, size):
+    """Cut the packed patch sequence near equal loads, keeping each attention segment intact."""
+    frames = len(offsets) - 1
+    cuts = [0]
+    for part in range(1, size):
+        # Leave at least one segment for each remaining rank. All ranks see
+        # the same grid, so they can compute the cuts independently on CPU.
+        candidates = range(cuts[-1] + 1, frames - (size - part) + 1)
+        target = part * offsets[-1]
+        cuts.append(min(candidates, key=lambda j: abs(size * offsets[j] - target)))
+    cuts.append(frames)
+    patch_counts = [offsets[b] - offsets[a] for a, b in zip(cuts, cuts[1:])]
+
+    start, stop = cuts[rank : rank + 2]
+    local_grid = []
+    cursor = 0
+    for t, h, w in grid:
+        count = min(stop, cursor + t) - max(start, cursor)
+        if count > 0:
+            local_grid.append([count, h, w])
+        cursor += t
+    return start, stop, local_grid, patch_counts
+
+
+def qwen4_exp_collate_metadata(batch, sp_pad, *, vision_rank=0, vision_size=1, vision_fallback=None):
     """Precompute Qwen4-Exp position-layout and ViT varlen metadata on CPU."""
     batch["qwen4_exp_position_ids_layout"] = "batch_first"
     multimodal_metadata = {}
@@ -348,6 +373,22 @@ def qwen4_exp_collate_metadata(batch, sp_pad):
                 cu_seqlens.append(cu_seqlens[-1] + frame_seqlen)
 
         padding = sp_pad.get(pixel_key, 0)
+        if vision_size > 1:
+            pixels = batch[pixel_key]
+            if len(cu_seqlens) - 1 >= vision_size:
+                start, stop, grid_thw_list, patch_counts = _qwen4_exp_vision_partition(
+                    grid_thw_list, cu_seqlens, vision_rank, vision_size
+                )
+                begin = cu_seqlens[start]
+                batch[pixel_key] = pixels[begin : cu_seqlens[stop]]
+                cu_seqlens = [offset - begin for offset in cu_seqlens[start : stop + 1]]
+                max_seqlen = max(h * w for _, h, w in grid_thw_list)
+                padding = 0
+                multimodal_metadata[f"vit_{modality}_patch_counts"] = patch_counts
+            else:
+                # Too few frames for a nonempty shard on every rank. Retain
+                # the standard Ulysses layout and global attention boundaries.
+                batch[pixel_key], padding = vision_fallback(pixel_key, pixels)
         if padding > 0:
             cu_seqlens.append(cu_seqlens[-1] + padding)
             max_seqlen = max(max_seqlen, padding)
@@ -3309,7 +3350,7 @@ class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
         pos_embeds = self.fast_pos_embed_interpolate(grid_thw_list)
 
         # --- Patch.1: Sequence parallel padding and slicing for position embeddings ---
-        if get_parallel_state().sp_enabled:
+        if get_parallel_state().sp_enabled and not kwargs.get("skip_ulysses", False):
             # Note: grid_thw records the original, unpadded visual shapes. However, the data collator
             # pads the visual sequence (hidden_states) to a multiple of (sp_size * pad_scale)
             # to support Sequence Parallelism and subsequent spatial merging.
@@ -3369,7 +3410,7 @@ class Qwen4ExpVisionModel(Qwen4ExpPreTrainedModel):
         position_embeddings = (emb.cos(), emb.sin())
 
         pad_seq_len = 0
-        if get_parallel_state().sp_enabled:
+        if get_parallel_state().sp_enabled and not kwargs.get("skip_ulysses", False):
             # --- Patch.3: Sequence parallel padding and slicing for sin/cos rotary embeddings ---
             cos, sin = position_embeddings
             # Similar to Patch.1, we pad and slice the rotary embeddings to align with the
@@ -3885,16 +3926,26 @@ class Qwen4ExpModel(Qwen4ExpPreTrainedModel):
                     inputs_embeds = inputs_embeds + fake_embeds.to(inputs_embeds.device, inputs_embeds.dtype)
                 continue
 
+            patch_counts = multimodal_metadata.get(f"vit_{modality}_patch_counts")
             vit_metadata = {
                 "grid_thw_list": multimodal_metadata.get(f"{modality}_grid_thw_list"),
                 "cu_seqlens": multimodal_metadata.get(f"vit_{modality}_cu_seqlens"),
                 "max_seqlen": multimodal_metadata.get(f"vit_{modality}_max_seqlen"),
             }
             with use_parallel_state(_qwen4_exp_vision_parallel_state(parallel_state)):
+                # Pass the choice through each checkpointed block so recomputation
+                # uses the same attention layout as the original forward.
                 embeds = self.visual(
-                    pixels.type(self.visual.dtype), grid_thw=grid, return_dict=True, vit_metadata=vit_metadata
+                    pixels.type(self.visual.dtype),
+                    grid_thw=grid,
+                    return_dict=True,
+                    vit_metadata=vit_metadata,
+                    skip_ulysses=patch_counts is not None,
                 ).pooler_output
-            if sp_enabled:
+            if patch_counts is not None:
+                lengths = [n // self.visual.spatial_merge_unit for n in patch_counts]
+                embeds = gather_packed_outputs(embeds, dim=0, lengths=lengths, group=sp_group)
+            elif sp_enabled:
                 embeds = gather_outputs(embeds, gather_dim=0, group=sp_group)
             embeds = embeds.to(inputs_embeds.device, inputs_embeds.dtype)
             if modality == "merged":

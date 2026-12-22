@@ -6,7 +6,7 @@ Supported in this correctness stage:
   GPU context parallelism (`cp_size > 1`).
 - GatedDeltaNet sequence-to-head all-to-all using the existing Qwen3.5
   causal-conv and gated-delta kernels over the active SP/CP group.
-- VisionModel follows Qwen3.5's SP path: each rank runs patch embedding and
+- By default VisionModel follows Qwen3.5's SP path. Each rank runs patch embedding and
   merger on its local visual-token shard, vision attention scopes `use_parallel_state`
   to a temporary Ulysses SP state so standard attention performs sequence/head
   exchange over the active SP/CP group, and only the merged features are
@@ -155,6 +155,25 @@ Only text-only FSDP ranks need a dummy forward.
 
 This can reduce FSDP waits when ranks have similar total patch counts but
 different proportions of images and videos. Each rank keeps its own samples.
+
+### Vision data parallelism within a text SP group
+
+Set `--model.vision_dp_when_sp=true` to run complete images and video time
+slices on individual ranks in the text sequence-parallel group. The default
+is `false`. With a single SP rank the option has no effect. Use the same
+FlashAttention backend as for the standard vision SP path.
+
+The collator chooses contiguous ranges of complete attention segments near
+equal patch counts. Each rank uses local positions and frame boundaries for
+all ViT blocks, including recomputation. This skips the per-block Ulysses
+exchanges. The model gathers the spatially merged features in input order
+before inserting them into the text sequence. FSDP communication and text
+sequence parallelism are unchanged.
+
+With `--model.merge_vision_inputs=true` the collator partitions images and
+video time slices together. Otherwise it partitions each modality separately.
+If a vision call has fewer segments than SP ranks, it uses the standard
+Ulysses path. Unequal image resolutions can produce unequal local patch counts.
 
 Known limitations:
 

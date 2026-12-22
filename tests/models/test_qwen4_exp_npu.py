@@ -153,9 +153,13 @@ def _check_merged_vision():
         "video_grid_thw": torch.tensor([[2, 4, 6]]),
     }
 
-    def run(merge):
+    def run(merge, vision_dp=False):
         model.zero_grad(set_to_none=True)
-        collate = MainCollator(merge_vision_inputs=merge, metadata_collate_func=modeling.qwen4_exp_collate_metadata)
+        collate = MainCollator(
+            merge_vision_inputs=merge,
+            vision_dp_when_sp=vision_dp,
+            metadata_collate_func=modeling.qwen4_exp_collate_metadata,
+        )
         batch = torch.utils._pytree.tree_map_only(torch.Tensor, lambda x: x.to(device), collate([sample]))
         output = model(**batch).last_hidden_state
         output.float().square().sum().backward()
@@ -170,10 +174,20 @@ def _check_merged_vision():
         ),
     ):
         expected = run(False)
-        actual = run(True)
-    for name, got, want in zip(("output", "qkv_grad"), actual, expected, strict=True):
-        error = (got - want).norm() / want.norm().clamp_min(1e-8)
-        assert error < 0.015, f"{name} relative L2: {error}"
+        merged = run(True)
+        # The single image falls back to Ulysses while video frames stay local.
+        separate = run(False, vision_dp=True)
+        # The two ranks now own 36 and 48 patches. No vision head exchange
+        # should run even though text sequence parallelism is still active.
+        with patch(
+            "veomni.ops.kernels.attention.ulysses.gather_seq_scatter_heads",
+            side_effect=AssertionError("Unexpected Ulysses exchange for local vision"),
+        ):
+            local = run(True, vision_dp=True)
+    for actual in (merged, separate, local):
+        for name, got, want in zip(("output", "qkv_grad"), actual, expected, strict=True):
+            error = (got - want).norm() / want.norm().clamp_min(1e-8)
+            assert error < 0.015, f"{name} relative L2: {error}"
 
 
 @torch.no_grad()

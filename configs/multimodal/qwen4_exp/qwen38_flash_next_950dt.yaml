@@ -7,6 +7,9 @@ model:
   # qsa_full_attention: true
 
   merge_vision_inputs: true
+  # Process complete images and video time slices locally when using text SP.
+  # vision_dp_when_sp: true
+
   megamoe_shared_expert_overlap: true
   basic_modules: [Qwen4ExpVisionBlock]
   broadcast_model_weights_from_rank0: false

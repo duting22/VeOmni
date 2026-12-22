@@ -104,6 +104,60 @@ def test_merge_vision_inputs_pads_after_packing_before_sp_slice(monkeypatch):
     torch.testing.assert_close(torch.cat(shards), expected)
 
 
+def test_vision_dp_keeps_whole_frames_and_global_text_layout(monkeypatch):
+    sample = _vision_sample(True, True)
+    # The equal patch split would divide the second video time slice.
+    ids = torch.tensor([1] + [121] * 6 + [120])
+    sample.update(input_ids=ids, labels=ids.clone(), image_mask=ids == 120, video_mask=ids == 121)
+    sample["pixel_values_videos"] = torch.randn(24, 96)
+    sample["video_grid_thw"] = torch.tensor([[3, 2, 4]])
+
+    def collate_metadata(batch, sp_pad, **kwargs):
+        # Whole-frame partitioning must see the original 28 patches, not a 32-patch SP buffer.
+        assert batch["pixel_values"].size(0) == 28
+        assert sp_pad["pixel_values"] == 0
+        modeling.qwen4_exp_collate_metadata(batch, sp_pad, **kwargs)
+
+    shards = []
+    for rank in range(2):
+        state = SimpleNamespace(sp_enabled=True, sp_size=2, sp_rank=rank)
+        monkeypatch.setattr(data_collator, "get_parallel_state", Mock(return_value=state))
+        reference = data_collator.MainCollator(
+            merge_vision_inputs=True, metadata_collate_func=modeling.qwen4_exp_collate_metadata
+        )([sample])
+        batch = data_collator.MainCollator(
+            merge_vision_inputs=True, vision_dp_when_sp=True, metadata_collate_func=collate_metadata
+        )([sample])
+        for key in ("input_ids", "position_ids", "labels", "cu_seq_lens_q", "image_grid_thw", "video_grid_thw"):
+            torch.testing.assert_close(batch[key], reference[key])
+        meta = batch["multimodal_metadata"]
+        assert meta["vit_merged_patch_counts"] == [12, 16]
+        assert meta["merged_image_patches"] == 4
+        assert meta["merged_grid_thw_list"] == ([[1, 2, 2], [1, 2, 4]] if rank == 0 else [[2, 2, 4]])
+        assert meta["vit_merged_cu_seqlens"].tolist() == ([0, 4, 12] if rank == 0 else [0, 8, 16])
+        shards.append(batch["pixel_values"])
+    torch.testing.assert_close(torch.cat(shards), torch.cat([sample["pixel_values"], sample["pixel_values_videos"]]))
+
+
+def test_vision_dp_falls_back_per_modality_when_frames_are_scarce(monkeypatch):
+    sample = _vision_sample(True, True)
+    for rank in range(2):
+        state = SimpleNamespace(sp_enabled=True, sp_size=2, sp_rank=rank)
+        monkeypatch.setattr(data_collator, "get_parallel_state", Mock(return_value=state))
+        collate = data_collator.MainCollator(
+            vision_dp_when_sp=True, metadata_collate_func=modeling.qwen4_exp_collate_metadata
+        )
+        batch = collate([sample])
+        meta = batch["multimodal_metadata"]
+        assert "vit_image_patch_counts" not in meta
+        assert meta["vit_image_cu_seqlens"].tolist() == [0, 4, 8]
+        expected = sample["pixel_values"] if rank == 0 else torch.zeros_like(sample["pixel_values"])
+        torch.testing.assert_close(batch["pixel_values"], expected)
+        assert meta["vit_video_patch_counts"] == [4, 4]
+        assert meta["vit_video_cu_seqlens"].tolist() == [0, 4]
+        torch.testing.assert_close(batch["pixel_values_videos"], sample["pixel_values_videos"].chunk(2)[rank])
+
+
 def test_merge_vision_inputs_preserves_packed_frame_boundaries():
     with pytest.raises(ValueError, match="vision metadata"):
         data_collator.MainCollator(merge_vision_inputs=True)

@@ -96,6 +96,14 @@ that doesn't expose them simply gets the runtime fallback (see below).
 | `vit_image_max_seqlen` | `int` (Python) | already includes SP-pad. |
 | `vit_video_cu_seqlens` / `vit_video_max_seqlen` | same | for video. |
 
+With Qwen4-Exp `model.vision_dp_when_sp`, the metadata hook requests SP padding
+and slicing only for the Ulysses fallback. For a whole-frame partition, `vit_{modality}_patch_counts`
+lists the unpadded patch count per SP rank. The grid list, cumulative lengths
+and maximum length then describe only the local frames. The original grid
+tensors still describe the full batch. The modality is `merged` when the
+encoder handles images and videos together. A missing patch-count list keeps
+the standard SP path, including when there are too few frames to share.
+
 Window-attention ViTs (qwen2.5-VL / qwen2.5-omni) add three more keys per
 modality — the host-side port of `get_window_index`:
 

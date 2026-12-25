@@ -5,6 +5,11 @@ model:
   # They force round-robin expert routing and replace sparse QSA with full causal FA2.
   # force_moe_load_balance: true
   # qsa_full_attention: true
+  # With full attention and ulysses_size > 1, the default is ulysses.
+  # With SP=2, BF16 and 16K tokens per rank, gathering only K/V reduces each rank's
+  # forward traffic per layer from 208 MiB (Ulysses) to 32 MiB sent.
+  # When a sample spans ranks, later ranks attend to longer prefixes and may do more work.
+  # full_attention_sp_implementation: kv_allgather
 
   merge_vision_inputs: true
   # Process complete images and video time slices locally when using text SP.

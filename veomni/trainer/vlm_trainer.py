@@ -15,7 +15,7 @@
 from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 import torch
 
@@ -127,8 +127,13 @@ class VLMMModelArguments(ModelArguments):
     )
     qsa_full_attention: bool = field(
         default=False,
+        metadata={"help": "Replace Qwen4-Exp QSA with full causal FA2, skipping the indexer. Requires cp_size=1."},
+    )
+    full_attention_sp_implementation: Literal["ulysses", "kv_allgather"] = field(
+        default="ulysses",
         metadata={
-            "help": "Replace Qwen4-Exp QSA with full causal FA2, skipping the indexer. Supports Ulysses with cp_size=1."
+            "help": "With qsa_full_attention and ulysses_size > 1, exchange attention heads (ulysses) "
+            "or gather keys and values while keeping queries local (kv_allgather)."
         },
     )
 
@@ -187,8 +192,9 @@ class VLMModelRuntime(VeOmniModelRuntime):
             raise ValueError("model.qsa_full_attention requires the VeOmni Qwen4-Exp VLM.")
         if self.model_config.model_type == "qwen4_exp":
             # Share the selection with attention and metadata preparation when resuming an exported config.
-            self.model_config.text_config.qsa_full_attention = args.qsa_full_attention
-            self.model.model.language_model.config.qsa_full_attention = args.qsa_full_attention
+            for text_config in (self.model_config.text_config, self.model.model.language_model.config):
+                text_config.qsa_full_attention = args.qsa_full_attention
+                text_config.full_attention_sp_implementation = args.full_attention_sp_implementation
         if args.qsa_full_attention:
             if args.ops_implementation.attn_implementation not in ("flash_attention_2", "veomni_flash_attention_2"):
                 raise ValueError("model.qsa_full_attention requires attn_implementation=flash_attention_2.")

@@ -71,11 +71,12 @@ def _parallel_states():
     return unsharded, ulysses
 
 
-def _check_full_attention():
+def _check_full_attention(implementation):
     device = torch.device("npu", dist.get_rank())
     unsharded, ulysses = _parallel_states()
     torch.manual_seed(51)
     config = _config()
+    config.full_attention_sp_implementation = implementation
     layer = modeling.Qwen4ExpTextAttention(config, 0).to(device=device, dtype=torch.bfloat16)
     rotary = modeling.Qwen4ExpTextRotaryEmbedding(config).to(device)
     # The middle document spans both ranks. Each side also has its own document boundary.
@@ -99,7 +100,10 @@ def _check_full_attention():
         expected.backward(dy)
         grads = {name: p.grad.float() for name, p in params.items()}
     layer.zero_grad(set_to_none=True)
-    with use_parallel_state(ulysses):
+    with (
+        use_parallel_state(ulysses),
+        patch.object(modeling, "all_gather_kv", wraps=modeling.all_gather_kv) as gather_kv,
+    ):
         start = dist.get_rank() * 128
         local = slice(start, start + 128)
         shard = x[:, local].detach().requires_grad_()
@@ -113,6 +117,7 @@ def _check_full_attention():
             max_length_k=max(lengths),
             packed_seq_lens=lengths,
         )[0]
+        assert gather_kv.call_count == (2 if implementation == "kv_allgather" else 0)
         actual.backward(dy[:, local].contiguous())
         reduced = {name: p.grad.float() for name, p in params.items()}
         for grad in reduced.values():
@@ -309,8 +314,9 @@ def _check_shared_ple(tmp_path):
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
-def test_ulysses_full_attention_matches_separate_documents():
-    torchrun(_check_full_attention, 2)
+@pytest.mark.parametrize("implementation", ["ulysses", "kv_allgather"])
+def test_sp_full_attention_matches_separate_documents(implementation):
+    torchrun(_check_full_attention, 2, implementation)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))

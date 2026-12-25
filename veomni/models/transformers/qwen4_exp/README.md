@@ -259,11 +259,28 @@ calls prepare their own metadata through the same validated path.
 Set `--model.qsa_full_attention true` in the VLM trainer to replace QSA with
 full causal attention. This Qwen4-Exp-only option defaults to false and requires
 the existing `model.ops_implementation.attn_implementation=flash_attention_2`
-selection, `cp_size=1`, and no KV cache. Ulysses, EP and FSDP are supported.
-With Ulysses, FA2 exchanges local Q/K/V for full sequences on a subset of heads
-and returns the local token shard. The Ulysses size must divide the query head
-count. KV heads are split or repeated by the standard FA2 adapter. For the
-24-query-head, 2-KV-head model with 16 GDN key heads, use 2, 4 or 8 ranks.
+selection, `cp_size=1`, and no KV cache. EP and FSDP are supported.
+
+With `--model.accelerator.ulysses_size` greater than one, use
+`--model.full_attention_sp_implementation` to choose how text FA2 uses that group.
+
+- `ulysses` (default) exchanges local Q/K/V for full sequences on a subset of
+  heads and returns the local token shard. The group size must divide the query
+  head count. The FA2 adapter splits or repeats KV heads as needed. For the
+  24-query-head, 2-KV-head model with 16 GDN key heads, use 2, 4 or 8 ranks.
+- `kv_allgather` keeps queries local and uses the same separate K and V
+  AllGather calls as sparse QSA. If a sample starts on an earlier rank, its
+  local queries can attend to that sample's prefix. FA2 must support
+  bottom-right causal masking (on NPU, the default `NPU_FA2_SPARSE_MODE=3`).
+  Long samples spanning several ranks can give later ranks more attention work.
+
+For example, to gather KV across two ranks with the FA2 backend, set
+
+```bash
+--model.qsa_full_attention=true \
+--model.accelerator.ulysses_size=2 \
+--model.full_attention_sp_implementation=kv_allgather
+```
 
 The QSA layers skip their indexer, compact selections and QSA metadata preparation.
 Their Q/K/V projections, normalization, RoPE, output gate and output projection

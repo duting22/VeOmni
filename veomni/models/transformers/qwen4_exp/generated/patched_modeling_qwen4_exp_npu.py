@@ -154,7 +154,12 @@ from veomni.models.transformers.qwen4_exp.packed_ple import (
     local_packed_positions,
 )
 from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
-from veomni.models.transformers.qwen4_exp.qsa_metadata import PreparedQSAMetadata, prepare_qsa_metadata
+from veomni.models.transformers.qwen4_exp.qsa_metadata import (
+    FullAttentionMetadata,
+    PreparedQSAMetadata,
+    prepare_full_attention_metadata,
+    prepare_qsa_metadata,
+)
 from veomni.models.utils.moe_utils import merged_experts_act_fn_forward
 from veomni.ops import VeomniOp
 from veomni.ops.kernels.gated_delta_rule import GROUPED_VALUE_HEAD_IMPLS
@@ -1419,7 +1424,7 @@ class Qwen4ExpTextAttention(nn.Module):
     # 2. Apply RoPE before the existing KV gather.
     # 3. Dispatch attention and preserve the output gate and projection.
     # 4. Share packed metadata with the sparse indexer.
-    # 5. Full causal FA2 uses the standard Ulysses exchange for sequence-local Q/K/V.
+    # 5. Full causal FA2 can exchange heads or gather KV for sequence-local queries.
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -1496,12 +1501,25 @@ class Qwen4ExpTextAttention(nn.Module):
                 self.layer_idx,
             )
             query_states = query_states.transpose(1, 2)
-        elif sp_enabled and not full_attention:
-            # Only sparse QSA needs global KV. FA2 exchanges all three local projections
-            # for full sequences per head and applies the global packed boundaries.
+        elif sp_enabled and (
+            not full_attention or getattr(self.config, "full_attention_sp_implementation", "ulysses") == "kv_allgather"
+        ):
+            if full_attention and qsa_metadata is None:
+                # Standalone attention calls bypass the text model's shared metadata.
+                lengths = kwargs.get("packed_seq_lens")
+                if lengths is None and kwargs.get("cu_seq_lens_q") is not None:
+                    lengths = kwargs["cu_seq_lens_q"].diff().tolist()
+                if lengths is not None:
+                    lengths = _qwen4_exp_validate_packed_seq_lens(lengths, input_shape[0], input_shape[1] * sp_size)
+                qsa_metadata = prepare_full_attention_metadata(lengths, sp_rank, input_shape[1], hidden_states.device)
             query_states = query_states.transpose(1, 2)
             key_states = all_gather_kv(key_states.transpose(1, 2), sp_group)
             value_states = all_gather_kv(value_states.transpose(1, 2), sp_group)
+            if full_attention:
+                # Sparse QSA indexes global positions. FA2 uses the local samples and their causal prefixes.
+                key_states = key_states[:, :, qsa_metadata.kv_span].contiguous()
+                value_states = value_states[:, :, qsa_metadata.kv_span].contiguous()
+                kwargs.update(qsa_metadata.fa_kwargs)
         else:
             query_states = query_states.transpose(1, 2)
             key_states = key_states.transpose(1, 2)
@@ -2368,7 +2386,7 @@ class Qwen4ExpTextDecoderLayer(GradientCheckpointingLayer):
         ple_packed_positions: torch.Tensor | None = None,
         ple_packed_boundary_indices: torch.Tensor | None = None,
         host_lookup_request=None,
-        qsa_metadata: PreparedQSAMetadata | None = None,
+        qsa_metadata: PreparedQSAMetadata | FullAttentionMetadata | None = None,
         round_robin_ids: torch.Tensor | None = None,
         **kwargs: Unpack[TransformersKwargs],
     ) -> torch.FloatTensor:
@@ -2561,15 +2579,22 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # once for direct TextModel callers (external inference, unit tests).
         packed_seq_lens = kwargs.pop("packed_seq_lens", None)
         cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
-        if cu_seq_lens_q is not None and packed_seq_lens is None:
-            sequence_length = inputs_embeds.shape[1] * sp_size if sp_enabled else inputs_embeds.shape[1]
-            packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
-                cu_seq_lens_q.diff().tolist(), inputs_embeds.shape[0], sequence_length
-            )
         full_attention = getattr(self.config, "qsa_full_attention", False)
-        if full_attention and cu_seq_lens_q is not None:
+        gather_kv = (
+            full_attention
+            and sp_enabled
+            and getattr(self.config, "full_attention_sp_implementation", "ulysses") == "kv_allgather"
+        )
+        derive_lengths = packed_seq_lens is None and cu_seq_lens_q is not None
+        if derive_lengths or (gather_kv and packed_seq_lens is not None):
+            packed_seq_lens = _qwen4_exp_validate_packed_seq_lens(
+                cu_seq_lens_q.diff().tolist() if derive_lengths else packed_seq_lens,
+                inputs_embeds.shape[0],
+                inputs_embeds.shape[1] * sp_size,
+            )
+        if full_attention and not gather_kv and cu_seq_lens_q is not None:
             # Direct callers may supply only Q boundaries. FA2 needs all four
-            # arguments to keep packed samples isolated after the Ulysses exchange.
+            # arguments to keep packed samples isolated.
             if kwargs.get("cu_seq_lens_k") is None:
                 kwargs["cu_seq_lens_k"] = cu_seq_lens_q
             if kwargs.get("max_length_q") is None:
@@ -2700,7 +2725,12 @@ class Qwen4ExpTextModel(Qwen4ExpPreTrainedModel):
         # Keep it local to this forward so checkpoint recomputation can reuse it,
         # without retaining device tensors in the cross-batch host cache.
         qsa_metadata = None
-        if (
+        if gather_kv:
+            # Preserve global boundaries for GDN and PLE. Only attention consumes the local FA2 layout.
+            qsa_metadata = prepare_full_attention_metadata(
+                packed_seq_lens, sp_rank, inputs_embeds.shape[1], inputs_embeds.device
+            )
+        elif (
             not cache_active
             and not full_attention
             and any(

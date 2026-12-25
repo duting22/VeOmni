@@ -11,12 +11,14 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Bounded host-only layout reuse for the compact QSA indexer."""
+"""Packed sample boundaries for sparse QSA and full attention with gathered KV."""
 
 import functools
 from dataclasses import dataclass
+from itertools import accumulate, pairwise
 
 import torch
+from transformers.modeling_flash_attention_utils import flash_attn_supports_top_left_mask
 
 from ....ops.kernels.qsa_indexer.ascendc import PackedBlockLayout
 
@@ -48,6 +50,53 @@ class PreparedQSAMetadata:
     ascendc_indexer_layout: PackedBlockLayout
 
 
+@dataclass(frozen=True)
+class FullAttentionMetadata:
+    kv_span: slice
+    fa_kwargs: dict
+
+
+def _local_prefix_layout(spans, local_seq_len, rank, compress_ratio):
+    """Pair each local query fragment with its sample prefix ending at the same token."""
+    left = rank * local_seq_len
+    right = left + local_seq_len
+    query_lengths, prefix_lengths = [], []
+    skip = 0
+    for start, end in spans:
+        if end <= left:
+            skip += (end - start) // compress_ratio
+        elif start < right:
+            stop = min(end, right)
+            query_lengths.append(stop - max(start, left))
+            prefix_lengths.append(stop - start)
+
+    # Sparse QSA gathers complete compression blocks. FA2 gathers individual tokens.
+    key_rows = slice(skip, skip + sum(length // compress_ratio for length in prefix_lengths))
+    return tuple(query_lengths), tuple(prefix_lengths), key_rows
+
+
+def prepare_full_attention_metadata(packed_seq_lens, rank, local_seq_len, device) -> FullAttentionMetadata:
+    """Prepare the FA2 arguments once for all layers with local queries and gathered KV."""
+    if flash_attn_supports_top_left_mask():
+        raise ValueError("Qwen4-Exp kv_allgather requires a bottom-right aligned causal mask.")
+
+    fa_kwargs = {"skip_ulysses": True}
+    if packed_seq_lens is None:
+        return FullAttentionMetadata(slice(0, (rank + 1) * local_seq_len), fa_kwargs)
+
+    spans = pairwise(accumulate(packed_seq_lens, initial=0))
+    queries, prefixes, kv_span = _local_prefix_layout(spans, local_seq_len, rank, compress_ratio=1)
+    # The NPU FA2 adapter reads cumulative lengths on the host.
+    device = "cpu" if device.type == "npu" else device
+    fa_kwargs.update(
+        cu_seq_lens_q=torch.tensor(list(accumulate(queries, initial=0)), dtype=torch.int32, device=device),
+        cu_seq_lens_k=torch.tensor(list(accumulate(prefixes, initial=0)), dtype=torch.int32, device=device),
+        max_length_q=max(queries),
+        max_length_k=max(prefixes),
+    )
+    return FullAttentionMetadata(kv_span, fa_kwargs)
+
+
 @functools.lru_cache(maxsize=2)
 def cached_host_metadata(
     segments: tuple[tuple[int, int, int], ...], compress_ratio: int, local_seq_len: int, rank: int, world_size: int
@@ -68,28 +117,15 @@ def cached_host_metadata(
         tuple(start for _, _, start in gathered_blocks),
     )
 
-    # CANN right-aligns each local query fragment with a document prefix ending
-    # at the same token. A prefix can include blocks owned by earlier ranks.
-    left = rank * local_seq_len
-    right = left + local_seq_len
-    query_lengths, prefix_lengths = [], []
-    skip = 0
-    for _, start, end in segments:
-        if end <= left:
-            skip += (end - start) // compress_ratio
-        elif start < right:
-            stop = min(end, right)
-            query_lengths.append(stop - max(start, left))
-            prefix_lengths.append(stop - start)
-
-    # Ulysses uses one packed row for CANN, so its key prefixes are contiguous.
-    key_rows = slice(skip, skip + sum(length // compress_ratio for length in prefix_lengths))
+    query_lengths, prefix_lengths, key_rows = _local_prefix_layout(
+        ((start, end) for _, start, end in segments), local_seq_len, rank, compress_ratio
+    )
     return HostQSAMetadata(
         tuple(len(bucket) for bucket in owned),
         tuple(value for section in sections for value in section),
         tuple(len(section) for section in sections),
-        tuple(query_lengths),
-        tuple(prefix_lengths),
+        query_lengths,
+        prefix_lengths,
         key_rows,
     )
 

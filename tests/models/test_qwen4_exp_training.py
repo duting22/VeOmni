@@ -27,9 +27,9 @@ from tests.tools.training_utils import make_eager_ops_config
 from veomni.checkpoint.dcp_checkpointer import _FrozenHostStager
 from veomni.data import data_collator
 from veomni.models.configuration_base import as_veomni_config
+from veomni.models.transformers.qwen4_exp import qsa_metadata
 from veomni.models.transformers.qwen4_exp.generated import patched_modeling_qwen4_exp_npu as modeling
 from veomni.models.transformers.qwen4_exp.qhc_fusion import validate_qhc_modules
-from veomni.models.transformers.qwen4_exp.qsa_metadata import prepare_qsa_metadata
 from veomni.ops.kernels.qsa_indexer.ascendc import select_block_starts
 
 
@@ -224,13 +224,73 @@ def test_router_uses_learned_probabilities_and_gradients(normalize, forced):
     )
 
 
-def test_full_attention_completes_packed_boundaries_and_bypasses_indexer(monkeypatch):
-    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy/config.json").text_config
+@pytest.mark.parametrize(
+    "rank, span, cu_q, cu_k",
+    [
+        (0, slice(0, 8), [0, 3, 8], [0, 3, 8]),
+        (1, slice(3, 16), [0, 8], [0, 13]),
+        (2, slice(3, 24), [0, 3, 8], [0, 16, 21]),
+        (3, slice(24, 32), [0, 8], [0, 8]),
+    ],
+)
+def test_kv_allgather_preserves_causal_prefix_and_sample_boundaries(rank, span, cu_q, cu_k):
+    # The second sample spans three ranks. The fourth rank starts a new sample.
+    meta = qsa_metadata.prepare_full_attention_metadata([3, 16, 5, 8], rank, 8, torch.device("cpu"))
+    assert meta.kv_span == span
+    assert meta.fa_kwargs["cu_seq_lens_q"].tolist() == cu_q
+    assert meta.fa_kwargs["cu_seq_lens_k"].tolist() == cu_k
+
+
+def test_kv_allgather_rejects_top_left_mask_before_communication(monkeypatch):
+    monkeypatch.setattr(qsa_metadata, "flash_attn_supports_top_left_mask", lambda: True)
+    with pytest.raises(ValueError, match="bottom-right"):
+        qsa_metadata.prepare_full_attention_metadata([16], rank=0, local_seq_len=8, device=torch.device("cpu"))
+
+
+def _full_attention_text_model(implementation):
+    config = AutoConfig.from_pretrained("tests/toy_config/qwen4_exp_toy").text_config
     config.ple_layer_ids = []
     config.qsa_full_attention = True
+    config.full_attention_sp_implementation = implementation
     config.layer_types = ["full_attention"] * config.num_hidden_layers
     as_veomni_config(config, validate=False)._set_ops_implementation(make_eager_ops_config())
-    model = modeling.Qwen4ExpTextModel(config)
+    return modeling.Qwen4ExpTextModel(config)
+
+
+def test_kv_allgather_reuses_local_boundaries_across_layers_and_recomputation(monkeypatch):
+    model = _full_attention_text_model("kv_allgather")
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    state = SimpleNamespace(ulysses_enabled=True, ulysses_group=None, ulysses_rank=1, ulysses_size=2, cp_enabled=False)
+    monkeypatch.setattr(modeling, "get_parallel_state", lambda: state)
+    monkeypatch.setattr(modeling, "all_gather_kv", lambda x, group: torch.cat((x, x), dim=2))
+    prepare = Mock(wraps=qsa_metadata.prepare_full_attention_metadata)
+    monkeypatch.setattr(modeling, "prepare_full_attention_metadata", prepare)
+
+    def attention(module, q, k, v, mask, **kwargs):
+        assert kwargs["skip_ulysses"]
+        assert q.size(2) == 8 and k.size(2) == v.size(2) == 11
+        assert kwargs["cu_seq_lens_q"].tolist() == [0, 3, 8]
+        assert kwargs["cu_seq_lens_k"].tolist() == [0, 6, 11]
+        assert (kwargs["max_length_q"], kwargs["max_length_k"]) == (5, 6)
+        return q.transpose(1, 2), None
+
+    fa = Mock(impl="flash_attention_2", side_effect=attention)
+    for layer in model.layers:
+        monkeypatch.setattr(layer.self_attn, "veomni_full_attn", fa)
+    bounds = torch.tensor([0, 5, 11, 16], dtype=torch.int32)
+    output = model(
+        input_ids=torch.arange(8)[None] + 3,
+        position_ids=torch.tensor([[3, 4, 5, 0, 1, 2, 3, 4]]),
+        cu_seq_lens_q=bounds,
+        use_cache=False,
+    )
+    output.last_hidden_state.sum().backward()
+    assert fa.call_count == 2 * len(model.layers)
+    prepare.assert_called_once()
+
+
+def test_full_attention_completes_packed_boundaries_and_bypasses_indexer(monkeypatch):
+    model = _full_attention_text_model("ulysses")
     bounds = torch.tensor([0, 3, 16], dtype=torch.int32)
     calls = []
 
@@ -258,7 +318,7 @@ def test_full_attention_completes_packed_boundaries_and_bypasses_indexer(monkeyp
 def test_indexer_metadata_survives_dataclass_rebuild_and_respects_shard_prefix(rank):
     # The second document crosses the rank boundary. The first and last are too short for a complete block.
     bounds = torch.tensor([0, 3, 14, 16], dtype=torch.int32)
-    meta = prepare_qsa_metadata(1, 8, 4, rank, 2, torch.device("cpu"), bounds)
+    meta = qsa_metadata.prepare_qsa_metadata(1, 8, 4, rank, 2, torch.device("cpu"), bounds)
     rebuilt = replace(meta, block_starts=meta.block_starts.clone())
     layout = rebuilt.ascendc_indexer_layout
     assert layout is meta.ascendc_indexer_layout

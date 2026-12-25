@@ -4,8 +4,8 @@ Supported in this correctness stage:
 
 - GPU and NPU VLM supervised fine-tuning with Ulysses sequence parallelism, plus
   GPU context parallelism (`cp_size > 1`).
-- GatedDeltaNet sequence-to-head all-to-all using the existing Qwen3.5
-  causal-conv and gated-delta kernels over the active SP/CP group.
+- GatedDeltaNet sequence-to-head all-to-all by default, with optional
+  state exchange on Ascend.
 - By default VisionModel follows Qwen3.5's SP path. Each rank runs patch embedding and
   merger on its local visual-token shard, vision attention scopes `use_parallel_state`
   to a temporary Ulysses SP state so standard attention performs sequence/head
@@ -253,6 +253,36 @@ forward prepares the device metadata before the decoder loop and reuses it acros
 QSA layers and checkpoint recomputation. Only rank-local query segment maps are
 materialized. Device tensors are not cached across forwards; direct indexer
 calls prepare their own metadata through the same validated path.
+
+## GatedDeltaNet sequence parallelism on Ascend
+
+By default, GDN uses Ulysses to process the full sequence on a subset of
+heads. To keep all heads on each rank's original token shard, set
+
+```bash
+--model.accelerator.ulysses_size=2 \
+--model.gdn_sp_implementation=state_exchange \
+--model.ops_implementation.chunk_gated_delta_rule_implementation=fla_npu \
+--model.ops_implementation.causal_conv1d_implementation=fla_npu
+```
+
+This mode uses the existing SP group with `cp_size=1`. It accepts a single
+packed BF16 stream per rank and also supports `triton` causal convolution.
+It requires a build of `fla_npu` with the AscendC state preprocessing and
+merge kernels and `chunk_bwd_dv_local` (available in the A5 26.10.0 build).
+The choice is independent of sparse QSA, full attention and vision partitioning.
+
+Ulysses gives each local head the full sequence before convolution.
+With `state_exchange`, each rank keeps its original token shard. For a sample
+that spans ranks, the rank handling its continuation takes up to
+`kernel_size - 1` preceding QKV projections from the previous rank for
+causal convolution. The recurrence exchanges fixed-size state summaries
+and combines only those belonging to the same sample.
+
+The two paths are mathematically equivalent in exact arithmetic, including
+the backward pass. When an SP boundary splits a sample's 64-token chunk,
+the order of BF16 operations changes. Rounding differences can be amplified
+in the gradients of `A_log`, `dt_bias` and `in_proj_a.weight`.
 
 ## Optional full causal attention in QSA layers
 

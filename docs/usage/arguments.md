@@ -993,6 +993,7 @@ Extends `ModelArguments` with encoder data-balancing options.
 | megamoe_shared_expert_overlap | `bool` | `False` | Run the Qwen4-Exp shared expert on a separate NPU stream during MegaMoE route summary readback. Requires `moe_implementation=megamoe_npu`. Routes without readback run the shared expert inline. |
 | qsa_full_attention | `bool` | `False` | Qwen4-Exp only. Replace QSA with full causal FA2 and bypass its indexer. Requires `attn_implementation=flash_attention_2`, `cp_size=1` and no KV cache. MFU and TFLOP/s use the same QSA FLOPs estimate in both modes, including the indexer. |
 | full_attention_sp_implementation | `Literal["ulysses", "kv_allgather"]` | `"ulysses"` | Qwen4-Exp text layers with `qsa_full_attention=true` and `ulysses_size > 1`. Use the standard FA2 head exchange (`ulysses`) or keep queries local and gather keys and values across the same group (`kv_allgather`). Both preserve packed sample boundaries. |
+| gdn_sp_implementation | `Literal["ulysses", "state_exchange"]` | `"ulysses"` | Qwen4-Exp GDN layers with `ulysses_size > 1`. Exchange sequence shards for head shards (`ulysses`) or keep each token shard and exchange convolution history and recurrent state summaries (`state_exchange`). The latter requires an NPU, `fla_npu` recurrence and `fla_npu` or `triton` causal convolution. |
 
 ### VLMMDataArguments
 

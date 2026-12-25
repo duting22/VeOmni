@@ -10,6 +10,8 @@ model:
   # forward traffic per layer from 208 MiB (Ulysses) to 32 MiB sent.
   # When a sample spans ranks, later ranks attend to longer prefixes and may do more work.
   # full_attention_sp_implementation: kv_allgather
+  # Keep GDN heads local and exchange states over the same SP group.
+  # gdn_sp_implementation: state_exchange
 
   merge_vision_inputs: true
   # Process complete images and video time slices locally when using text SP.

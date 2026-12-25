@@ -71,6 +71,58 @@ def _parallel_states():
     return unsharded, ulysses
 
 
+def _check_gdn_state_exchange():
+    device = torch.device("npu", dist.get_rank())
+    unsharded, sp = _parallel_states()
+    torch.manual_seed(51)
+    config = _config()
+    config.gdn_sp_implementation = "state_exchange"
+    config.linear_key_head_dim = config.linear_value_head_dim = 128
+    config.linear_num_key_heads, config.linear_num_value_heads = 4, 8
+    config._set_ops_implementation(
+        make_eager_ops_config(
+            causal_conv1d_implementation="fla_npu",
+            chunk_gated_delta_rule_implementation="fla_npu",
+            gdn_grouped_qk=True,
+            fuse_gdn_pack_norm=True,
+        )
+    )
+    layer = modeling.Qwen4ExpTextGatedDeltaNet(config, 0).to(device=device, dtype=torch.bfloat16)
+    x = torch.randn(1, 512, config.hidden_size, device=device, dtype=torch.bfloat16)
+    dy = torch.randn_like(x)
+    with torch.no_grad():
+        # Keep the state gradient across the cut large enough to test both directions.
+        layer.A_log.fill_(-4)
+        for t in (*layer.parameters(), x, dy):
+            dist.broadcast(t, 0)
+    local = slice(dist.get_rank() * 256, (dist.get_rank() + 1) * 256)
+    for lengths, gate_tol in (([64, 320, 128], 0.015), ([255, 129, 128], 0.02), ([256, 256], 0.015)):
+        cu = torch.tensor([0, *accumulate(lengths)], dtype=torch.int32)
+        layer.zero_grad(set_to_none=True)
+        with use_parallel_state(unsharded):
+            ref = x.detach().requires_grad_()
+            expected = layer(ref, cu_seq_lens_q=cu, packed_seq_lens=lengths)
+            expected.backward(dy)
+            grads = {name: p.grad.float() for name, p in layer.named_parameters()}
+        layer.zero_grad(set_to_none=True)
+        with use_parallel_state(sp), patch.object(modeling, "coalesced_gather_aligned", side_effect=AssertionError):
+            shard = x[:, local].detach().requires_grad_()
+            actual = layer(shard, cu_seq_lens_q=cu, packed_seq_lens=lengths)
+            actual.backward(dy[:, local].contiguous())
+            reduced = {name: p.grad.float() for name, p in layer.named_parameters()}
+            for grad in reduced.values():
+                dist.all_reduce(grad)
+        for name, got, want in [
+            ("output", actual, expected[:, local]),
+            ("dx", shard.grad, ref.grad[:, local]),
+            *((name, reduced[name], grads[name]) for name in grads),
+        ]:
+            error = (got.float() - want.float()).norm() / want.float().norm().clamp_min(1e-8)
+            # Cutting a BF16 chunk after one token changes the gate reductions.
+            tol = gate_tol if name in ("A_log", "dt_bias") else 0.015
+            assert error < tol, f"{lengths} {name} relative L2: {error}"
+
+
 def _check_full_attention(implementation):
     device = torch.device("npu", dist.get_rank())
     unsharded, ulysses = _parallel_states()
@@ -311,6 +363,12 @@ def _check_shared_ple(tmp_path):
         finally:
             storage.close()
     assert worker_devices == {device.index}, f"Expected PLE worker on {device}, got {worker_devices}"
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
+def test_gdn_state_exchange_matches_unsharded():
+    pytest.importorskip("fla_npu")
+    torchrun(_check_gdn_state_exchange, 2)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))

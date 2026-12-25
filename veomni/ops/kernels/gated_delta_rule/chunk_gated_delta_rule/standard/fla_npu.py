@@ -25,13 +25,19 @@ intermediate arithmetic and reciprocal norms. QKV are materialized in BNSD.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import torch
 from torch import Tensor
 
 from .....registry import SavedState
 from ...optional import optional_tensor, unused_like
+
+
+if TYPE_CHECKING:
+    from veomni.distributed.sequence_parallel.gdn_state import GDNStateExchange
 
 
 _DEFAULT_VARLEN_CHUNK_SIZES = (16, 32, 64, 128, 608 * 2)
@@ -50,6 +56,7 @@ class _Meta:
     cu_seqlens_list: list[int] | None
     chunk_indices: dict[str, Tensor | None] | None
     chunk_indices_list: dict[str, list[int] | None] | None
+    state_exchange: GDNStateExchange | None
 
 
 def _l2norm_fwd(x: Tensor, dim: int = -1, eps: float = 1e-6) -> tuple[Tensor, Tensor]:
@@ -246,7 +253,7 @@ def _chunk_list(
     return chunk_indices_list.get(str(chunk_size))
 
 
-def _get_gdn_ops():
+def _get_gdn_ops(*, state_exchange: bool = False):
     """Load the stable AscendC API without legacy dispatcher registration."""
     try:
         from fla_npu.ops import ascendc
@@ -259,6 +266,17 @@ def _get_gdn_ops():
     for name in ("chunk_gated_delta_rule_fwd", "chunk_gated_delta_rule_bwd"):
         if not callable(getattr(ascendc, name, None)):
             raise RuntimeError(f"Installed fla_npu is missing the stable GDN entry {name}.")
+    if state_exchange:
+        # Check on every rank before the sender and receiver take different paths.
+        for name in (
+            "chunk_gated_delta_rule_fwd_prepare",
+            "pre_process_fwd_kernel_merged",
+            "chunk_bwd_dv_local",
+            "pre_process_bwd_kernel_merged",
+            "merge_fwd_bwd_kernel",
+        ):
+            if not callable(getattr(ascendc, name, None)):
+                raise RuntimeError(f"GDN state_exchange requires fla_npu.ops.ascendc.{name}.")
     return ascendc
 
 
@@ -270,6 +288,57 @@ def _validate_gdn_contract(q: Tensor, k: Tensor, v: Tensor, chunk_size: int, ini
         raise ValueError("fla_npu GDN on A3/A5 requires K=V=128 and chunk_size=64.")
     if initial_state is not None and initial_state.dtype not in (torch.bfloat16, torch.float32):
         raise ValueError("fla_npu GDN requires a bfloat16 or float32 initial_state.")
+
+
+def _exchange_boundary_state(ops, state_exchange, q, k, v, g, beta, scale, chunk_size, grad_output=None):
+    """Build, gather and merge the state summaries of cross-rank samples.
+
+    Forward returns initial states for the local recurrence. Backward returns
+    terminal state gradients. Only the first sample in forward or the last
+    sample in backward can receive a nonzero boundary value.
+    """
+    forward = grad_output is None
+    cu = state_exchange.cu_seqlens
+    heads, key_dim, value_dim = v.size(1), k.size(-1), v.size(-1)
+    send = state_exchange.following_ranks if forward else state_exchange.previous_ranks
+    receive = state_exchange.previous_ranks if forward else state_exchange.following_ranks
+    shape = (heads, key_dim, value_dim + key_dim)
+    if send:
+        # Only the last local sample can continue to the right. In backward
+        # only the first sample can propagate a state gradient to the left.
+        start, end = cu[-2:] if forward else cu[:2]
+        bounds = [0, end - start]
+        indices = _prepare_chunk_indices_list(bounds, chunk_size)
+        q, k, v = (x[:, :, start:end].contiguous() for x in (q, k, v))
+        gates = g[:, start:end].transpose(1, 2).contiguous()
+        weights = beta[:, start:end].transpose(1, 2).contiguous().float()
+        _, _, _, _, _, cumulative, w, u, _ = ops.chunk_gated_delta_rule_fwd_prepare(
+            q, k, v, gates, weights, cu_seqlens=bounds, chunk_indices=indices, use_exp2=False
+        )
+        # The state preprocess kernels use exp2. GDN and dv_local use exp.
+        log2_gates = cumulative * math.log2(math.e)
+        if forward:
+            summary = ops.pre_process_fwd_kernel_merged(k, w, u, g=log2_gates, cu_seqlens=bounds)
+        else:
+            do = grad_output[:, start:end].transpose(1, 2).contiguous()
+            dv = ops.chunk_bwd_dv_local(
+                q, k, do, cumulative, scale, chunk_size, cu_seqlens=bounds, chunk_indices=indices
+            )
+            summary = ops.pre_process_bwd_kernel_merged(
+                q, k, w, do, dv, scale, chunk_size, g=log2_gates, cu_seqlens=bounds
+            )
+        summary = summary.view(shape)
+    else:
+        summary = k.new_zeros(shape, dtype=torch.float32)
+
+    summaries = state_exchange.gather(summary)
+    states = k.new_zeros((len(cu) - 1, heads, key_dim, value_dim))
+    if receive:
+        # Merge only ranks belonging to this sample, in causal (or reverse) order.
+        state = summary.new_empty((heads, key_dim, value_dim))
+        ops.merge_fwd_bwd_kernel(state, summaries, receive, state_exchange.rank, forward=forward)
+        states[0 if forward else -1].copy_(state)
+    return states
 
 
 def _chunk_fwd(
@@ -334,6 +403,7 @@ def _chunk_bwd(
     chunk_indices: dict[str, Tensor | None] | None,
     chunk_indices_list: dict[str, list[int] | None] | None,
     chunk_size: int,
+    dht: Tensor | None = None,
 ) -> tuple[Tensor, Tensor, Tensor, Tensor, Tensor]:
     """Consume saved cumulative gates/A and return gradients of raw inputs."""
     if initial_state is not None and initial_state.dtype != torch.bfloat16:
@@ -352,7 +422,7 @@ def _chunk_bwd(
         cu_seqlens=cu_seqlens_list,
         chunk_indices=_chunk_list(chunk_indices_list, chunk_size),
         initial_state=initial_state,
-        dht=None,
+        dht=dht,
         layout="BNSD",
         use_exp2=False,
         use_qk_l2norm_in_kernel=False,
@@ -380,12 +450,13 @@ def forward(
     chunk_indices: object = None,
     chunk_indices_list: object = None,
     scale: float | None = None,
+    state_exchange: GDNStateExchange | None = None,
 ) -> tuple[tuple[Tensor, Tensor], SavedState]:
     """AscendC fused chunk gated delta rule. Layout is FLA ``[B, T, H, D]``.
 
     Empty or omitted *initial_state* / *cu_seqlens* are unused. Unused final
-    state is an empty tensor so the registry output stays tensors-only. This
-    adapter does not expose ``dh0`` or consume ``dht``. Trainable
+    state is an empty tensor so the registry output stays tensors-only.
+    State exchange supplies internal boundary states and gradients. Trainable
     ``initial_state`` and ``output_final_state=True`` with trainable inputs
     are rejected. Extra NPU varlen tables are accepted; missing
     host chunk tables are filled from ``cu_seqlens`` without device uploads.
@@ -452,7 +523,7 @@ def forward(
     if output_final_state and inputs_need_grad:
         raise NotImplementedError(
             "fla_npu chunk_gated_delta_rule cannot differentiate the final state "
-            "(this adapter does not pass dht). Set output_final_state=False, or use "
+            "from a loss. Set output_final_state=False, or use "
             "the 'triton' backend if you need a final-state loss."
         )
 
@@ -488,6 +559,13 @@ def forward(
 
     if scale is None:
         scale = key_h.shape[-1] ** -0.5
+    if state_exchange is not None:
+        if initial_opt is not None or output_final_state:
+            raise ValueError("GDN state exchange manages its own boundary states.")
+        _validate_gdn_contract(query_h, key_h, value_h, chunk_size, None)
+        initial_state = initial_opt = _exchange_boundary_state(
+            _get_gdn_ops(state_exchange=True), state_exchange, query_h, key_h, value_h, g, beta, scale, chunk_size
+        )
     guarded_fwd = input_guard(_chunk_fwd)
     g_cum, output, a, final_state = guarded_fwd(
         query_h,
@@ -519,6 +597,7 @@ def forward(
             saved_cu_seqlens,
             query_inv_norm,
             key_inv_norm,
+            *((g,) if state_exchange is not None else ()),
         ),
         _Meta(
             scale,
@@ -530,6 +609,7 @@ def forward(
             cu_seqlens_list,
             chunk_indices,
             chunk_indices_list,
+            state_exchange,
         ),
     )
 
@@ -555,11 +635,26 @@ def backward(grad_output: tuple[Tensor, Tensor], saved: SavedState) -> tuple[Ten
         cu_seqlens,
         query_inv_norm,
         key_inv_norm,
+        *raw_gates,
     ) = saved.tensors
     do, _dht = grad_output
     initial_opt = initial_state if meta.has_initial_state else None
     cu_opt = cu_seqlens if meta.has_cu_seqlens else None
 
+    dht = None
+    if meta.state_exchange is not None:
+        dht = _exchange_boundary_state(
+            _get_gdn_ops(),
+            meta.state_exchange,
+            query_h,
+            key_h,
+            value_h,
+            raw_gates[0],
+            beta,
+            meta.scale,
+            meta.chunk_size,
+            do,
+        )
     guarded_bwd = input_guard(_chunk_bwd)
     grad_q_h, grad_k_h, grad_v_h, grad_beta, grad_g = guarded_bwd(
         query_h,
@@ -576,6 +671,7 @@ def backward(grad_output: tuple[Tensor, Tensor], saved: SavedState) -> tuple[Ten
         meta.chunk_indices,
         meta.chunk_indices_list,
         meta.chunk_size,
+        dht,
     )
     if meta.use_qk_l2norm:
         grad_q_h = _l2norm_bwd(query_h, query_inv_norm, grad_q_h)

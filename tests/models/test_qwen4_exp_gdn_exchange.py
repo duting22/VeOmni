@@ -1,4 +1,4 @@
-"""Exact coalesced GDN permutations, including padding, subgroups and backward."""
+"""GDN head exchange, convolution history and packed sequence boundaries."""
 
 from datetime import timedelta
 
@@ -9,7 +9,39 @@ import torch.distributed as dist
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.launch_utils import spawn_with_rendezvous
 from veomni.distributed.sequence_parallel.gdn_exchange import coalesced_gather_aligned, pack
+from veomni.distributed.sequence_parallel.gdn_state import GDNStateExchange
 from veomni.models.configuration_base import as_veomni_config
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_state_exchange_preserves_packed_cuts():
+    # The middle sample starts one token before rank 1 and ends inside rank 3.
+    plans = [GDNStateExchange.from_lengths([7, 20, 5], 8, rank, 4, None) for rank in range(4)]
+    assert [p.cu_seqlens for p in plans] == [(0, 7, 8), (0, 8), (0, 8), (0, 3, 8)]
+    assert [p.history for p in plans] == [0, 1, 9, 17]
+    assert [p.previous_ranks for p in plans] == [0, 1, 2, 3]
+    assert [p.following_ranks for p in plans] == [3, 2, 1, 0]
+    assert not GDNStateExchange.from_lengths([8, 8], 8, 1, 2, None).active
+
+
+def _check_conv_history(group, size, rank):
+    # Rank 1 starts with one token of history and ends in a different document.
+    # Rank 3 participates in both collectives despite having no shared sample.
+    lengths = [7, 5, 12, 8] if size == 4 else [7, 9]
+    plan = GDNStateExchange.from_lengths(lengths, 8, rank, size, group)
+    x = torch.arange(rank * 8, (rank + 1) * 8, dtype=torch.float32).view(1, 8, 1).requires_grad_()
+    extended, bounds = plan.prepare_conv(x, kernel_size=4)
+    prefix = [0, 1, 3, 0][rank]
+    torch.testing.assert_close(extended.flatten(), torch.arange(rank * 8 - prefix, (rank + 1) * 8).float())
+    expected = [[0, 7, 8], [0, 5, 9] if size == 4 else [0, 9], [0, 11], [0, 8]]
+    assert bounds.tolist() == expected[rank]
+    (extended.sum() * (rank + 1)).backward()
+    grad = torch.full_like(x, rank + 1)
+    if rank == 0:
+        grad[:, -1:] += 2
+    if size == 4 and rank == 1:
+        grad[:, -3:] += 3
+    torch.testing.assert_close(x.grad, grad)
 
 
 def _worker(rank, world, endpoint):
@@ -22,6 +54,7 @@ def _worker(rank, world, endpoint):
         odd = dist.new_group([1, 3])
         for group in (dist.group.WORLD, even if rank % 2 == 0 else odd):
             size, local_rank = dist.get_world_size(group), dist.get_rank(group)
+            _check_conv_history(group, size, local_rank)
             for dtype in (torch.float32, torch.bfloat16):
                 torch.manual_seed(rank + 3)
                 shapes = [(2, 3, 8, 7)] * 2 + [(2, 3, 16, 5), (2, 3, 16), (2, 3, 16)]

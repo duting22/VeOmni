@@ -136,6 +136,13 @@ class VLMMModelArguments(ModelArguments):
             "or gather keys and values while keeping queries local (kv_allgather)."
         },
     )
+    gdn_sp_implementation: Literal["ulysses", "state_exchange"] = field(
+        default="ulysses",
+        metadata={
+            "help": "Qwen4-Exp GDN sequence parallelism. Exchange heads (ulysses) or keep local tokens and "
+            "exchange convolution history and recurrent states (state_exchange, fla_npu)."
+        },
+    )
 
 
 @dataclass
@@ -190,11 +197,14 @@ class VLMModelRuntime(VeOmniModelRuntime):
                 layer.mlp.megamoe_shared_expert_overlap = True
         if args.qsa_full_attention and self.model_config.model_type != "qwen4_exp":
             raise ValueError("model.qsa_full_attention requires the VeOmni Qwen4-Exp VLM.")
+        if args.gdn_sp_implementation == "state_exchange" and self.model_config.model_type != "qwen4_exp":
+            raise ValueError("model.gdn_sp_implementation=state_exchange requires the VeOmni Qwen4-Exp VLM.")
         if self.model_config.model_type == "qwen4_exp":
             # Share the selection with attention and metadata preparation when resuming an exported config.
             for text_config in (self.model_config.text_config, self.model.model.language_model.config):
                 text_config.qsa_full_attention = args.qsa_full_attention
                 text_config.full_attention_sp_implementation = args.full_attention_sp_implementation
+                text_config.gdn_sp_implementation = args.gdn_sp_implementation
         if args.qsa_full_attention:
             if args.ops_implementation.attn_implementation not in ("flash_attention_2", "veomni_flash_attention_2"):
                 raise ValueError("model.qsa_full_attention requires attn_implementation=flash_attention_2.")

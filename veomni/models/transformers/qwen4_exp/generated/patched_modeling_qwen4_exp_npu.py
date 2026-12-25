@@ -24,7 +24,7 @@
 #    - method_override: Qwen4ExpTextGatedDeltaNet.__init__
 #      Bind instance-local GDN VeomniOps; keep Qwen4ExpTextRMSNormGated for the weight
 #    - method_override: Qwen4ExpTextGatedDeltaNet.forward
-#      Run Qwen4-Exp GatedDeltaNet in full-sequence/local-head Ulysses layout
+#      Run Qwen4-Exp GatedDeltaNet with Ulysses or local-sequence state exchange
 #    - method_override: Qwen4ExpTextQSAIndexer.__init__
 #      Pass config to Qwen4ExpTextRMSNorm and bind an instance-local partial rope VeomniOp
 #    - method_override: Qwen4ExpTextQSAIndexer.forward
@@ -142,6 +142,7 @@ from veomni.distributed.parallel_state import _init_parallel_state, get_parallel
 from veomni.distributed.sequence_parallel import gather_outputs, slice_input_tensor, sp_pad_and_slice
 from veomni.distributed.sequence_parallel.data import gather_packed_outputs
 from veomni.distributed.sequence_parallel.gdn_exchange import coalesced_gather_aligned
+from veomni.distributed.sequence_parallel.gdn_state import GDNStateExchange
 from veomni.distributed.sequence_parallel.ulysses import gather_heads_scatter_seq, gather_seq_scatter_heads
 from veomni.models.loss_utils import ForCausalLMLoss, load_balancing_loss
 
@@ -762,6 +763,7 @@ def torch_recurrent_gated_delta_rule(
 class Qwen4ExpTextGatedDeltaNet(nn.Module):
     def __init__(self, config, layer_idx):
         super().__init__()
+        self.config = config
         self.hidden_size = config.hidden_size
         self.num_v_heads = config.linear_num_value_heads
         self.num_k_heads = config.linear_num_key_heads
@@ -831,10 +833,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         **kwargs: Unpack[TransformersKwargs],
     ):
         # --- Patch.1 ---
-        # Freeze the configured GDN kernels on each model instance.
-        # Exchange local sequence ownership for local head ownership under Ulysses.
-        # Slice depthwise-convolution and recurrent parameters by local head range.
-        # Restore local-sequence/full-head layout before the output gate.
+        # Ulysses distributes heads. State exchange keeps all heads on the original token shard.
         hidden_states = apply_mask_to_padding_states(hidden_states, attention_mask)
         batch_size, seq_len, _ = hidden_states.shape
         parallel_state = get_parallel_state()
@@ -857,6 +856,20 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 "Qwen4-Exp GatedDeltaNet does not support KV/recurrent cache state under Ulysses/CP."
             )
 
+        state_exchange = None
+        if sp_enabled and getattr(self.config, "gdn_sp_implementation", "ulysses") == "state_exchange":
+            if self.veomni_chunk_gated_delta_rule.impl != "fla_npu" or self.veomni_causal_conv1d.impl not in (
+                "fla_npu",
+                "triton",
+            ):
+                raise ValueError(
+                    "GDN state_exchange requires chunk_gated_delta_rule_implementation=fla_npu and "
+                    "causal_conv1d_implementation=fla_npu or triton."
+                )
+            if batch_size != 1:
+                raise ValueError("GDN state_exchange expects a single packed token stream per rank.")
+            state_exchange = GDNStateExchange.from_lengths(packed_seq_lens, seq_len, sp_rank, sp_size, sp_group)
+        use_ulysses = sp_enabled and state_exchange is None
         use_precomputed_states = cache_params is not None and cache_params.has_previous_state(
             self.layer_idx, state_idx=0
         )
@@ -865,7 +878,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         b = self.in_proj_b(hidden_states)
         a = self.in_proj_a(hidden_states)
 
-        if sp_enabled:
+        if use_ulysses:
             if self.num_k_heads % sp_size != 0 or self.num_v_heads % sp_size != 0:
                 raise ValueError(
                     f"sp_size ({sp_size}) must divide Qwen4-Exp GatedDeltaNet key heads "
@@ -947,7 +960,9 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             local_num_v_heads = self.num_v_heads
             local_key_dim = self.key_dim
             local_value_dim = self.value_dim
-            if packed_seq_lens is not None:
+            if state_exchange is not None:
+                mixed_qkv, cu_seq_lens_q = state_exchange.prepare_conv(mixed_qkv, self.conv_kernel_size)
+            if cu_seq_lens_q is not None:
                 if cache_params is not None:
                     raise ValueError("Qwen4-Exp packed GDN training does not support recurrent cache state.")
                 conv_weight = self.conv1d.weight.squeeze(1)
@@ -978,6 +993,10 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                         seq_idx=None,
                         backend="triton",
                     )
+                    if state_exchange is not None:
+                        # The extra tokens supply convolution history only.
+                        mixed_qkv = mixed_qkv[:, -seq_len:]
+                        cu_seq_lens_q = torch.tensor(state_exchange.cu_seqlens, dtype=torch.int32, device="cpu")
             elif use_precomputed_states and seq_len == 1 and not cache_params.layers[self.layer_idx].record_past:
                 mixed_qkv = mixed_qkv.transpose(1, 2)
                 conv_state = cache_params.layers[self.layer_idx].conv_states[0]
@@ -1017,7 +1036,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
             value = value.reshape(batch_size, -1, local_num_v_heads, self.head_v_dim).contiguous()
         beta = b.sigmoid()
 
-        if sp_enabled:
+        if use_ulysses:
             value_head_start = sp_rank * local_num_v_heads
             value_head_slice = slice(value_head_start, value_head_start + local_num_v_heads)
             g = -self.A_log[value_head_slice].float().exp() * F.softplus(a.float() + self.dt_bias[value_head_slice])
@@ -1041,6 +1060,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
                 cu_seq_lens_q,
                 output_final_state=False,
                 use_qk_l2norm_in_kernel=not packed_norm,
+                **({"state_exchange": state_exchange} if state_exchange is not None and state_exchange.active else {}),
             )
         elif packed_seq_lens is not None:
             # Eager has no varlen path, so run each packed segment on its own.
@@ -1096,7 +1116,7 @@ class Qwen4ExpTextGatedDeltaNet(nn.Module):
         if cache_params is not None:
             cache_params.update_recurrent_state(last_recurrent_state, self.layer_idx)
 
-        if sp_enabled:
+        if use_ulysses:
             core_attn_out = gather_heads_scatter_seq(
                 core_attn_out,
                 head_dim=2,

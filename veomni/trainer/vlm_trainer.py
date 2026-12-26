@@ -129,11 +129,12 @@ class VLMMModelArguments(ModelArguments):
         default=False,
         metadata={"help": "Replace Qwen4-Exp QSA with full causal FA2, skipping the indexer. Requires cp_size=1."},
     )
-    full_attention_sp_implementation: Literal["ulysses", "kv_allgather"] = field(
+    full_attention_sp_implementation: Literal["ulysses", "ulysses_allgather", "kv_allgather"] = field(
         default="ulysses",
         metadata={
-            "help": "With qsa_full_attention and ulysses_size > 1, exchange attention heads (ulysses) "
-            "or gather keys and values while keeping queries local (kv_allgather)."
+            "help": "With qsa_full_attention, exchange heads with AllToAll (ulysses), use AllGather for the "
+            "two-rank head exchange (ulysses_allgather, otherwise standard Ulysses), or keep queries local "
+            "and gather keys and values (kv_allgather)."
         },
     )
     gdn_sp_implementation: Literal["ulysses", "state_exchange"] = field(

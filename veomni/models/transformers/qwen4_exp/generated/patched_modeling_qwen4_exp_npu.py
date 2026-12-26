@@ -163,6 +163,7 @@ from veomni.models.transformers.qwen4_exp.qsa_metadata import (
 )
 from veomni.models.utils.moe_utils import merged_experts_act_fn_forward
 from veomni.ops import VeomniOp
+from veomni.ops.kernels.attention.ulysses import prepare_ulysses_qkv, restore_ulysses_output
 from veomni.ops.kernels.gated_delta_rule import GROUPED_VALUE_HEAD_IMPLS
 from veomni.ops.kernels.moe_experts.standard.megamoe_shared import overlap_shared_expert
 from veomni.ops.kernels.swiglu_mlp import has_plain_linear_projections
@@ -1458,6 +1459,8 @@ class Qwen4ExpTextAttention(nn.Module):
         sp_enabled, sp_group, sp_rank, sp_size = _qwen4_exp_sequence_parallel_state(parallel_state)
         # --- Patch.5 ---
         full_attention = getattr(self.config, "qsa_full_attention", False)
+        sp_impl = getattr(self.config, "full_attention_sp_implementation", "ulysses")
+        use_ulysses_ag = full_attention and sp_size == 2 and sp_impl == "ulysses_allgather"
         if full_attention:
             if parallel_state.cp_enabled or past_key_values is not None:
                 raise NotImplementedError("Qwen4-Exp full attention requires cp_size=1 and no KV cache.")
@@ -1521,9 +1524,7 @@ class Qwen4ExpTextAttention(nn.Module):
                 self.layer_idx,
             )
             query_states = query_states.transpose(1, 2)
-        elif sp_enabled and (
-            not full_attention or getattr(self.config, "full_attention_sp_implementation", "ulysses") == "kv_allgather"
-        ):
+        elif sp_enabled and (not full_attention or sp_impl == "kv_allgather"):
             if full_attention and qsa_metadata is None:
                 # Standalone attention calls bypass the text model's shared metadata.
                 lengths = kwargs.get("packed_seq_lens")
@@ -1541,6 +1542,11 @@ class Qwen4ExpTextAttention(nn.Module):
                 value_states = value_states[:, :, qsa_metadata.kv_span].contiguous()
                 kwargs.update(qsa_metadata.fa_kwargs)
         else:
+            if use_ulysses_ag:
+                query_states, key_states, value_states, _ = prepare_ulysses_qkv(
+                    query_states, key_states, value_states, group=sp_group, ulysses_size=sp_size, use_all_gather=True
+                )
+                kwargs["skip_ulysses"] = True
             query_states = query_states.transpose(1, 2)
             key_states = key_states.transpose(1, 2)
             value_states = value_states.transpose(1, 2)
@@ -1560,6 +1566,8 @@ class Qwen4ExpTextAttention(nn.Module):
                 dropout=0.0 if not self.training else self.attention_dropout,
                 **kwargs,
             )
+            if use_ulysses_ag:
+                attn_output = restore_ulysses_output(attn_output, group=sp_group, use_all_gather=True)
         else:
             attn_output, attn_weights = self.veomni_qsa_attn(
                 query_states,

@@ -71,6 +71,35 @@ def ulysses_mask_lengths(q_length: int, kv_length: int, mask_length: int | None)
     return full_q_length, full_kv_length
 
 
+class _TwoRankHeadExchange(torch.autograd.Function):
+    """Exchange heads and tokens by gathering only the peer-bound half on each rank."""
+
+    @staticmethod
+    def forward(ctx, x, group, scatter_dim, gather_dim):
+        if dist.get_world_size(group) != 2 or x.size(scatter_dim) % 2:
+            raise ValueError("Ulysses with AllGather requires two ranks and an evenly divisible split dimension.")
+        ctx.group, ctx.scatter_dim, ctx.gather_dim = group, scatter_dim, gather_dim
+        rank = dist.get_rank(group)
+        parts = x.chunk(2, dim=scatter_dim)
+        send = parts[1 - rank].contiguous()
+        received = send.new_empty((2 * send.size(0), *send.shape[1:]))
+        dist.all_gather_into_tensor(received, send, group=group)
+        # Both ranks have [A1, B0]. Restore A0 on rank 0 and B1 on rank 1.
+        blocks = list(received.chunk(2, dim=0))
+        if gather_dim == 1 and x.size(0) == 1:
+            # Packed sequences are already in source order in the receive buffer.
+            blocks[rank].copy_(parts[rank])
+            return received.flatten(0, 1).unsqueeze(0)
+        blocks[rank] = parts[rank]
+        return torch.cat(blocks, dim=gather_dim)
+
+    @staticmethod
+    def backward(ctx, grad_output):
+        # This is a permutation. Invert the exchange without reducing gradients.
+        grad = _TwoRankHeadExchange.apply(grad_output, ctx.group, ctx.gather_dim, ctx.scatter_dim)
+        return grad, None, None, None
+
+
 def prepare_ulysses_qkv(
     query: torch.Tensor,
     key: torch.Tensor,
@@ -78,6 +107,7 @@ def prepare_ulysses_qkv(
     *,
     group: ProcessGroup,
     ulysses_size: int,
+    use_all_gather: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, int]:
     """Gather sequence and scatter heads for Q/K/V in ``[B, S, H, D]`` layout."""
     query_head_count = query.shape[2]
@@ -98,7 +128,9 @@ def prepare_ulysses_qkv(
             f"num_key_value_heads ({key_value_head_count}) must be divisible by ulysses_size ({ulysses_size})"
         )
 
-    if query.ndim == 4 and query.size(0) == 1:
+    if use_all_gather:
+        query, key, value = (_TwoRankHeadExchange.apply(x, group, 2, 1) for x in (query, key, value))
+    elif query.ndim == 4 and query.size(0) == 1:
         query, key, value = query.squeeze(0), key.squeeze(0), value.squeeze(0)
         query = gather_seq_scatter_heads(query, seq_dim=0, head_dim=1, group=group)
         key = gather_seq_scatter_heads(key, seq_dim=0, head_dim=1, group=group)
@@ -127,8 +159,11 @@ def slice_ulysses_head_auxiliary(
     return auxiliary.narrow(0, head_start, local_query_head_count).contiguous()
 
 
-def restore_ulysses_output(output: torch.Tensor, *, group: ProcessGroup) -> torch.Tensor:
+def restore_ulysses_output(output: torch.Tensor, *, group: ProcessGroup, use_all_gather: bool = False) -> torch.Tensor:
     """Gather heads and scatter sequence for attention output in ``[B, S, H, D]`` layout."""
+    if use_all_gather:
+        return _TwoRankHeadExchange.apply(output, group, 1, 2)
+
     if output.ndim == 4 and output.size(0) == 1:
         output = output.squeeze(0)
         output = gather_heads_scatter_seq(output, seq_dim=0, head_dim=1, group=group)

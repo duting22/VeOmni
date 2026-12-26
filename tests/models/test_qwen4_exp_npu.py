@@ -155,6 +155,8 @@ def _check_full_attention(implementation):
     with (
         use_parallel_state(ulysses),
         patch.object(modeling, "all_gather_kv", wraps=modeling.all_gather_kv) as gather_kv,
+        patch.object(dist, "all_gather_into_tensor", wraps=dist.all_gather_into_tensor) as gather,
+        patch.object(dist, "all_to_all_single", wraps=dist.all_to_all_single) as exchange,
     ):
         start = dist.get_rank() * 128
         local = slice(start, start + 128)
@@ -171,6 +173,14 @@ def _check_full_attention(implementation):
         )[0]
         assert gather_kv.call_count == (2 if implementation == "kv_allgather" else 0)
         actual.backward(dy[:, local].contiguous())
+        if implementation == "ulysses_allgather":
+            # Q, K, V and output, then their inverse exchanges in backward.
+            exchange.assert_not_called()
+            sent = [call.args[1].numel() for call in gather.call_args_list]
+            half_q = 128 * (config.num_attention_heads // 2) * config.head_dim
+            half_kv = 128 * (config.num_key_value_heads // 2) * config.head_dim
+            assert sorted(sent) == sorted([half_q, half_kv, half_kv, half_q] * 2)
+            assert all(call.kwargs["group"] is ulysses.ulysses_group for call in gather.call_args_list)
         reduced = {name: p.grad.float() for name, p in params.items()}
         for grad in reduced.values():
             dist.all_reduce(grad)
@@ -372,7 +382,7 @@ def test_gdn_state_exchange_matches_unsharded():
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(nproc=2, device="accelerator"))
-@pytest.mark.parametrize("implementation", ["ulysses", "kv_allgather"])
+@pytest.mark.parametrize("implementation", ["ulysses", "ulysses_allgather", "kv_allgather"])
 def test_sp_full_attention_matches_separate_documents(implementation):
     torchrun(_check_full_attention, 2, implementation)
 

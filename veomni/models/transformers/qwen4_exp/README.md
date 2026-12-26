@@ -298,6 +298,12 @@ With `--model.accelerator.ulysses_size` greater than one, use
   heads and returns the local token shard. The group size must divide the query
   head count. The FA2 adapter splits or repeats KV heads as needed. For the
   24-query-head, 2-KV-head model with 16 GDN key heads, use 2, 4 or 8 ranks.
+- `ulysses_allgather` targets two-rank SP groups on devices such as Ascend
+  950DT where AllGather can deliver higher bandwidth than AllToAll. Each
+  rank submits only the half destined for its peer and combines the received
+  half with its local half. This preserves the Ulysses head partition and
+  exchanges the same amount of data between ranks. Backward reverses the
+  exchange without summing gradients. Larger groups use standard Ulysses.
 - `kv_allgather` keeps queries local and uses the same separate K and V
   AllGather calls as sparse QSA. If a sample starts on an earlier rank, its
   local queries can attend to that sample's prefix. FA2 must support

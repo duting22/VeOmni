@@ -5,7 +5,11 @@ model:
   # They force round-robin expert routing and replace sparse QSA with full causal FA2.
   # force_moe_load_balance: true
   # qsa_full_attention: true
-  # With full attention and ulysses_size > 1, the default is ulysses.
+  # With qsa_full_attention enabled, choose at most one alternative to ulysses (AllToAll).
+  # On Ascend 950DT, two-rank AllGather can deliver higher bandwidth than AllToAll.
+  # Each rank sends only its peer's half and keeps the same Ulysses head partition.
+  # This optimization requires ulysses_size: 2. Larger groups use standard Ulysses.
+  # full_attention_sp_implementation: ulysses_allgather
   # With SP=2, BF16 and 16K tokens per rank, gathering only K/V reduces each rank's
   # forward traffic per layer from 208 MiB (Ulysses) to 32 MiB sent.
   # When a sample spans ranks, later ranks attend to longer prefixes and may do more work.
@@ -59,6 +63,7 @@ model:
     state_offload_prefetch_fraction: 0.2
   accelerator:
     init_device: meta
+    # In this 32-device setup without DP replication, dp_shard_size = 32 / ulysses_size.
     dp_shard_size: 32
     ep_size: 16
     ulysses_size: 1

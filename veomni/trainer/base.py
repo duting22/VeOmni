@@ -717,7 +717,11 @@ class BaseTrainer(Stateful, ABC):
             if channel_loss_callback is not None
             else nullcontext()
         )
-        with micro_step_context:
+        profile_callback = getattr(self, "profile_callback", None)
+        profile_context = (
+            profile_callback.micro_step_context(self.state) if profile_callback is not None else nullcontext()
+        )
+        with micro_step_context, profile_context:
             micro_batch = self.preforward(micro_batch)
             if channel_loss_callback is not None:
                 channel_loss_callback.strip_model_inputs(micro_batch)

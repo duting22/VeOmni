@@ -13,11 +13,14 @@
 # limitations under the License.
 
 import time
+from contextlib import nullcontext
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Dict, List, Union
 
 from tqdm import trange
 
 from ...utils import helper
+from ...utils.device import IS_NPU_AVAILABLE
 from ...utils.dist_utils import all_reduce
 from ...utils.logging import get_logger
 from .base import Callback, TrainerState
@@ -160,8 +163,13 @@ class WandbTraceCallback(Callback):
 
 
 class ProfileTraceCallback(Callback):
+    _megamoe_profile = None
+    _micro_step = None
+
     def on_train_begin(self, state: TrainerState, **kwargs) -> None:
         args: "VeOmniArguments" = self.trainer.args
+        if args.train.profile.megamoe:
+            self._init_megamoe_profile(args)
         if args.train.profile.this_rank:
             self.profiler = helper.create_profiler(
                 start_step=args.train.profile.start_step,
@@ -174,6 +182,57 @@ class ProfileTraceCallback(Callback):
                 global_rank=args.train.global_rank,
             )
             self.profiler.start()
+
+    def _init_megamoe_profile(self, args: "VeOmniArguments") -> None:
+        profile = args.train.profile
+        if not IS_NPU_AVAILABLE or args.model.ops_implementation.moe_implementation != "megamoe_npu":
+            raise ValueError("train.profile.megamoe requires moe_implementation=megamoe_npu on Ascend.")
+        if not 1 <= profile.start_step < profile.end_step:
+            raise ValueError("MegaMoE profiling requires 1 <= start_step < end_step.")
+        if profile.megamoe_max_pending_calls < 1:
+            raise ValueError("MegaMoE profiling requires megamoe_max_pending_calls > 0.")
+        if profile.trace_dir.startswith("hdfs://"):
+            raise ValueError("MegaMoE profiling requires a local or mounted trace_dir.")
+        if not profile.rank0_only or args.train.global_rank == 0:
+            from hyper_multicore.diagnostics.profiler import mega_kernel_profile
+
+            self._megamoe_profile = mega_kernel_profile
+
+    def on_step_begin(self, state: TrainerState, micro_batches=None, **kwargs) -> None:
+        profile = self.trainer.args.train.profile
+        self._micro_step = None
+        if not profile.megamoe or not profile.start_step <= state.global_step < profile.end_step:
+            return
+        if micro_batches is not None and max(profile.megamoe_micro_step) >= len(micro_batches):
+            raise ValueError(
+                f"megamoe_micro_step={profile.megamoe_micro_step} is out of range for {len(micro_batches)} microbatches."
+            )
+        if self._megamoe_profile is not None:
+            self._micro_step = 0
+
+    def micro_step_context(self, state: TrainerState):
+        """Capture one microbatch, including checkpoint recomputation and backward."""
+        if self._micro_step is None:
+            return nullcontext()
+        train = self.trainer.args.train
+        profile = train.profile
+        micro_step = self._micro_step
+        self._micro_step += 1
+        if micro_step not in profile.megamoe_micro_step:
+            return nullcontext()
+
+        filename = f"step{state.global_step}_micro{micro_step}_rank{train.global_rank}.json"
+        path = Path(profile.trace_dir) / "megamoe" / filename
+
+        def save_trace(profiler):
+            profiler.export_chrome_trace(path)
+            logger.info("Saved MegaMoE trace to %s", path)
+
+        return self._megamoe_profile(
+            on_trace_ready=save_trace,
+            detailed_task_names=profile.megamoe_detailed_task_names,
+            max_pending_calls=profile.megamoe_max_pending_calls,
+        )
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
         args: "VeOmniArguments" = self.trainer.args

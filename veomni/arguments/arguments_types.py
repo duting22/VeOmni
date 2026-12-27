@@ -342,11 +342,11 @@ class WandbConfig:
 
 @dataclass
 class ProfileConfig:
-    """train.profile.* — Torch profiler settings."""
+    """train.profile.* — Torch and MegaMoE profiler settings."""
 
     enable: bool = field(
         default=False,
-        metadata={"help": "Enable profiling."},
+        metadata={"help": "Enable the Torch profiler."},
     )
     start_step: int = field(
         default=1,
@@ -382,6 +382,30 @@ class ProfileConfig:
             "help": "whether to profile rank0 only. When false, every rank will be profiled; Please expect many files to save, which can be slow and take a lot of disk space."
         },
     )
+    megamoe: bool = field(
+        default=False,
+        metadata={"help": "Record HyperMulticore internal MegaMoE traces independently of the Torch profiler."},
+    )
+    megamoe_micro_step: List[int] = field(
+        default_factory=lambda: [0],
+        metadata={"help": "Zero-based microbatch indices to profile in each selected training step."},
+    )
+    megamoe_detailed_task_names: bool = field(
+        default=False,
+        metadata={"help": "Include owner and task numbers in MegaMoE trace event names."},
+    )
+    megamoe_max_pending_calls: int = field(
+        default=16,
+        metadata={"help": "Number of MegaMoE invocation buffers to retain on device before copying records to CPU."},
+    )
+
+    def __post_init__(self) -> None:
+        # YAML can still supply a single index without argparse's list conversion.
+        if type(self.megamoe_micro_step) is int:
+            self.megamoe_micro_step = [self.megamoe_micro_step]
+        indices = self.megamoe_micro_step
+        if not isinstance(indices, list) or not indices or any(type(i) is not int or i < 0 for i in indices):
+            raise ValueError("train.profile.megamoe_micro_step requires one or more non-negative integer indices.")
 
 
 @dataclass

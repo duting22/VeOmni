@@ -549,11 +549,15 @@ The default `mode=None` follows TorchTitan's main path by using the `inductor` b
 
 ### ProfileConfig
 
-`train.profile.*` — Torch profiler settings.
+`train.profile.*` — Torch and MegaMoE profiler settings.
 
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
-| enable | `bool` | `False` | Enable profiling. |
+| enable | `bool` | `False` | Enable the Torch profiler. |
+| megamoe | `bool` | `False` | Record internal HyperMulticore events for `moe_implementation=megamoe_npu` on Ascend. Works independently of `enable`. |
+| megamoe_micro_step | `List[int]` | `[0]` | Zero-based microbatch indices to record in each selected training step. |
+| megamoe_detailed_task_names | `bool` | `False` | Include owner and task numbers in MegaMoE event names. |
+| megamoe_max_pending_calls | `int` | `16` | Maximum number of MegaMoE invocation buffers on device before a transfer to CPU. Smaller values reduce device memory at the cost of more frequent transfers. |
 | start_step | `int` | `1` | Start step for profiling. |
 | end_step | `int` | `2` | End step for profiling. |
 | trace_dir | `str` | `"./trace"` | Directory to save profiling traces. |
@@ -562,6 +566,14 @@ The default `mode=None` follows TorchTitan's main path by using the `inductor` b
 | with_stack | `bool` | `True` | Record stack traces. |
 | with_modules | `bool` | `False` | Record module hierarchy in profiler traces. |
 | rank0_only | `bool` | `True` | Profile rank 0 only. |
+
+Use `--train.profile.megamoe_micro_step 0 1` to capture the first two microbatches
+of each selected step. MegaMoE profiling records forward, checkpoint recomputation
+and backward in a separate Chrome trace for each selected microbatch and rank under
+`<trace_dir>/megamoe/step{step}_micro{index}_rank{global_rank}.json`.
+Use a local or mounted directory. Internal events can produce large files.
+Buffer transfers and trace export can increase step time. Disable capture for
+throughput measurements.
 
 ### ChannelLossConfig
 

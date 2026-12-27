@@ -15,6 +15,8 @@
 """Check routing, per-group executor settings and expert gradients on Ascend."""
 
 import json
+import sys
+from contextlib import contextmanager
 from importlib.resources import files
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -26,11 +28,90 @@ from torch import nn
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.tools.launch_utils import torchrun
+from veomni.arguments import ProfileConfig, parse_args
 from veomni.distributed.parallel_state import _init_parallel_state
 from veomni.ops.kernels._ascend950 import Ascend950KernelRequirement
 from veomni.ops.kernels.moe_experts.standard import eager, megamoe, megamoe_shared
 from veomni.ops.kernels.moe_experts.standard.megamoe_tuning import _ACTIVATION_BUILD, TUNING_ENV, parse_overrides
+from veomni.trainer.callbacks import trace_callback
 from veomni.utils.device import IS_NPU_AVAILABLE, get_torch_device
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_megamoe_profile_micro_steps(monkeypatch, tmp_path):
+    assert ProfileConfig().megamoe_micro_step == [0]
+    config = tmp_path / "profile.yaml"
+    config.write_text("megamoe_micro_step: 1\n", encoding="utf-8")
+    monkeypatch.setattr(sys, "argv", ["train", str(config)])
+    assert parse_args(ProfileConfig).megamoe_micro_step == [1]
+    monkeypatch.setattr(sys, "argv", ["train", str(config), "--megamoe_micro_step", "0", "1"])
+    assert parse_args(ProfileConfig).megamoe_micro_step == [0, 1]
+    monkeypatch.setattr(sys, "argv", ["train", "--megamoe_micro_step=2"])
+    assert parse_args(ProfileConfig).megamoe_micro_step == [2]
+    for invalid in ([], [-1, 0], [True], [0, "1"]):
+        with pytest.raises(ValueError, match="megamoe_micro_step"):
+            ProfileConfig(megamoe_micro_step=invalid)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    ("enabled", "rank", "rank0_only", "indices", "expected_indices"),
+    [
+        (False, 0, True, [0, 1], []),
+        (True, 0, True, [0, 1], [0, 1]),
+        (True, 1, True, [0, 1], []),
+        (True, 1, False, [0, 2], [0, 2]),
+        (True, 0, True, [1], [1]),
+    ],
+)
+def test_megamoe_profile_window(monkeypatch, tmp_path, enabled, rank, rank0_only, indices, expected_indices):
+    profile = ProfileConfig(
+        megamoe=enabled,
+        start_step=2,
+        end_step=4,
+        rank0_only=rank0_only,
+        trace_dir=str(tmp_path),
+        megamoe_micro_step=indices,
+        megamoe_max_pending_calls=3,
+        megamoe_detailed_task_names=True,
+    )
+    profile.this_rank = False
+    args = SimpleNamespace(
+        train=SimpleNamespace(global_rank=rank, profile=profile),
+        model=SimpleNamespace(ops_implementation=SimpleNamespace(moe_implementation="megamoe_npu")),
+    )
+    state = trace_callback.TrainerState()
+    callback = trace_callback.ProfileTraceCallback(SimpleNamespace(args=args))
+    traces = []
+
+    @contextmanager
+    def record(*, on_trace_ready, detailed_task_names, max_pending_calls):
+        assert detailed_task_names and max_pending_calls == 3
+        yield
+        on_trace_ready(SimpleNamespace(export_chrome_trace=traces.append))
+
+    monkeypatch.setattr(trace_callback, "IS_NPU_AVAILABLE", True)
+    monkeypatch.setitem(
+        sys.modules, "hyper_multicore.diagnostics.profiler", SimpleNamespace(mega_kernel_profile=record)
+    )
+    callback.on_train_begin(state)
+    for step in range(1, 5):
+        state.global_step = step
+        callback.on_step_begin(state, micro_batches=[{}, {}, {}])
+        for _ in range(3):
+            with callback.micro_step_context(state):
+                pass
+        callback.on_step_end(state)
+
+    assert traces == [
+        tmp_path / "megamoe" / f"step{step}_micro{index}_rank{rank}.json"
+        for step in (2, 3)
+        for index in expected_indices
+    ]
+    if enabled:
+        state.global_step = 2
+        with pytest.raises(ValueError, match="out of range"):
+            callback.on_step_begin(state, micro_batches=[{}])
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

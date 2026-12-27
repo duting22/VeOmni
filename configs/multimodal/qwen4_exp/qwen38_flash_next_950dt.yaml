@@ -117,6 +117,14 @@ data:
     release_shared_memory_gil: true
 
 train:
+  # Capture internal MegaMoE tasks on rank 0 for the first two microbatches of step 10.
+  # Each microbatch gets a separate Chrome trace without requiring the Torch profiler.
+  # profile:
+  #   megamoe: true
+  #   megamoe_micro_step: [0, 1]
+  #   start_step: 10
+  #   end_step: 11
+  #   trace_dir: ./trace
   sync_each_train_step: false
   freeze_vit: false
   freeze_ple_table: true
